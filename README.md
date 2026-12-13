@@ -1,5 +1,14 @@
 # Manhunt Night v1.7.5 Stable
 
+> **🏁 프로젝트 종결 / PROJECT CLOSED — 2026-12-14 (KST)**
+>
+> 소유자의 결정으로 이 프로젝트의 개발·기능 추가·유지보수·신규 배포를 종료합니다. 기존 소스·릴리스·문서·검증 기록은 역사 자료로 보존하며, 아래 로드맵과 미완료 항목은 활성 개발 계획이 아닙니다. 새로운 작업을 예정하지 않습니다.
+>
+> 마지막 승인된 Stable v1.7.5와 기존 배포 자산·검증 기록을 보존합니다. 실제 8인 성능·네트워크 계측은 미검증 상태입니다.
+>
+> Development has ended. Existing source, releases, and documentation remain available as historical records. No further releases or maintenance are planned.
+
+
 **2026-11-18 사용자 정식 승인 · 신규/변경 기능 실기 14/14 통과 · 자동 회귀 249/249 통과.** 이전 [v1.6.0 Stable](https://github.com/geumyi22/Manhunt-Night/releases/tag/v1.6.0)의 원본 파일과 검증 기록은 보존합니다.
 
 정식 경기 2~8명(러너 1명·헌터 1~7명), 1인 연습 지원. Minecraft Bedrock 26.62 이상 기준, 정식 Script API server 2.11.0/server-ui 2.3.0 사용.
