@@ -1,4 +1,5 @@
 import {inBounds} from './expansion-core.js';
+import {borderCenter} from './world-compat.js';
 
 export const SUMMON_ITEM='mh:summon_scroll';
 const RECEIPT='mh:summon_receipt';
@@ -27,13 +28,13 @@ export function summonConfig(config){return {
 export function outsideRunner(point,dimension,runner,limit){return !runner||runner.dimension.id!==dimension||distance(point,runner.location)>limit;}
 
 /** Conservative loaded-chunk test. Reject unrecognized floors rather than guess collision shapes. */
-export function safeSummonSpot(dimension,point,occupied=[]){
- if(!inBounds(point,dimension.id)||occupied.some(p=>distance(point,p)<1.3))return false;
+export function safeSummonSpot(dimension,point,occupied=[],center={x:0,z:0}){
+ if(!inBounds(point,dimension.id,center)||occupied.some(p=>distance(point,p)<1.3))return false;
  const x=Math.floor(point.x),y=Math.floor(point.y),z=Math.floor(point.z),height=dimension.heightRange;
  if(height&&(y-1<height.min||y+1>=height.max))return false;
  try{
   for(let dx=-1;dx<=1;dx++)for(let dz=-1;dz<=1;dz++){
-   if(!inBounds({x:x+dx,z:z+dz},dimension.id))return false;
+   if(!inBounds({x:x+dx,z:z+dz},dimension.id,center))return false;
    const ground=dimension.getBlock({x:x+dx,y:y-1,z:z+dz});
    if(!ground||!FLOOR.has(ground.typeId)||ground.isWaterlogged)return false;
    for(let dy=0;dy<=1;dy++){
@@ -46,8 +47,9 @@ export function safeSummonSpot(dimension,point,occupied=[]){
  }catch{return false;}
 }
 
-export function planSummonSpots(caller,count,runner,limit,occupied=[]){
+export function planSummonSpots(caller,count,runner,limit,occupied=[],center={x:0,z:0}){
  const result=[],base=caller.location,dimension=caller.dimension,used=[...occupied,position(base)];
+ if(!inBounds(base,dimension.id,center))return null;
  const cache=new Map(),view={id:dimension.id,heightRange:dimension.heightRange,getBlock:p=>{const key=`${p.x},${p.y},${p.z}`;if(!cache.has(key))cache.set(key,dimension.getBlock(p));return cache.get(key);}};
  // Bounded local search also serves six teammates in an eight-player round.
  // No forced chunk loading; insufficient safe spots cancel the entire summon.
@@ -55,7 +57,7 @@ export function planSummonSpots(caller,count,runner,limit,occupied=[]){
   for(let dx=-radius;dx<=radius;dx++)for(let dz=-radius;dz<=radius;dz++){
    if(Math.max(Math.abs(dx),Math.abs(dz))!==radius)continue;
    const point={x:Math.floor(base.x)+dx+.5,y:Math.floor(base.y)+dy,z:Math.floor(base.z)+dz+.5};
-   if(!outsideRunner(point,dimension.id,runner,limit)||!safeSummonSpot(view,point,used))continue;
+   if(!outsideRunner(point,dimension.id,runner,limit)||!safeSummonSpot(view,point,used,center))continue;
    result.push(point);used.push(point);if(result.length===count)return result;
   }
  }
@@ -67,6 +69,7 @@ export function createSummon(world,system,state,{tell,report,save,inventory,isDe
  const participants=()=>world.getAllPlayers().filter(p=>state().roster.includes(p.name));
  const hunters=()=>participants().filter(p=>p.name!==state().runner&&!isDead(p));
  const data=()=>state().summon??=(newSummonState(state().round));
+ const centerFor=id=>borderCenter(state(),id);
  const announce=(p,m)=>{try{tell(p,m);}catch(e){report('summon message',e);}};
  const reject=(p,m)=>{announce(p,'§e소집 실패: '+m);return false;};
  const sound=p=>{if(summonConfig(state().config).sound)try{p.playSound('random.orb');}catch(e){report('summon sound',e);}};
@@ -85,7 +88,15 @@ export function createSummon(world,system,state,{tell,report,save,inventory,isDe
  }
  function rollback(tx){
   const remaining=[];for(const entry of tx.origins){const p=world.getAllPlayers().find(q=>q.name===entry.name);if(!p||isDead(p)){remaining.push(entry);continue;}
-   try{if(p.dimension.id!==entry.dimension||distance(p.location,entry.location)>.1)move(p,entry.location,entry.dimension,entry.rotation);}catch(e){remaining.push(entry);report('summon rollback',e);}
+   try{
+    if(p.dimension.id===entry.dimension&&distance(p.location,entry.location)<=.1)continue;
+    // A stale journal can point outside a repaired portable world's bounds.
+    // Preserve it for a retry or explicit acceptance instead of moving outside.
+    if(state().config.features?.borders!==false&&!inBounds(entry.location,entry.dimension,centerFor(entry.dimension))){
+     remaining.push(entry);continue;
+    }
+    move(p,entry.location,entry.dimension,entry.rotation);
+   }catch(e){remaining.push(entry);report('summon rollback',e);}
   }
   tx.origins=remaining;
   const caller=world.getAllPlayers().find(p=>p.name===tx.caller);
@@ -137,7 +148,7 @@ export function createSummon(world,system,state,{tell,report,save,inventory,isDe
    for(const name of names){
     const p=online.find(q=>q.name===name);if(!p||isDead(p))return reject(admin,`${name}님이 접속하고 부활한 뒤 다시 시도하세요.`);
     const occupied=online.filter(q=>q.name!==name&&q.dimension.id===p.dimension.id&&!isDead(q)).map(q=>position(q.location));
-    if(!safeSummonSpot(p.dimension,p.location,occupied))return reject(admin,`${name}님을 경계 안의 넓고 평평한 안전 지면에 세워 주세요.`);
+    if(!safeSummonSpot(p.dimension,p.location,occupied,centerFor(p.dimension.id)))return reject(admin,`${name}님을 경계 안의 넓고 평평한 안전 지면에 세워 주세요.`);
     accepted.push({name,dimension:p.dimension.id,location:position(p.location)});
    }
   }catch(e){report('summon manual validation',e);return reject(admin,'현재 위치를 확인할 수 없습니다.');}
@@ -176,7 +187,7 @@ export function createSummon(world,system,state,{tell,report,save,inventory,isDe
   const team=hunters().filter(h=>h.name!==p.name),targets=team.filter(h=>h.dimension.id===p.dimension.id);
   if(!targets.length){for(const h of team)announce(h,`§e${p.name}님이 다른 차원에서 소집을 요청했습니다. 차원 간 이동은 하지 않습니다.`);return reject(p,'같은 차원에 소집 가능한 헌터가 없습니다.');}
   const occupied=online.filter(q=>q.dimension.id===p.dimension.id&&!isDead(q)).map(q=>position(q.location));
-  const spots=planSummonSpots(p,targets.length,runner,config.distance,occupied);
+  const spots=planSummonSpots(p,targets.length,runner,config.distance,occupied,centerFor(p.dimension.id));
   if(!spots)return reject(p,'주변에 전원이 안전하게 설 공간이 부족합니다. 넓고 평평한 지면에서 다시 사용하세요.');
   const snapshot={round:s.round,dimension:p.dimension.id,caller:position(p.location),uses:d.uses,readyAt:d.readyAt};
   const token=`${s.round}:${++d.serial}:${p.id}:${system.currentTick}`;
@@ -189,17 +200,19 @@ export function createSummon(world,system,state,{tell,report,save,inventory,isDe
    const latest=inventory(p)?.getItem(slot),liveRunner=world.getAllPlayers().find(q=>q.name===s.runner&&!isDead(q));
    if(s.phase!=='running'||s.config.features?.summon===false||s.round!==snapshot.round||isDead(p)||p.dimension.id!==snapshot.dimension||distance(p.location,snapshot.caller)>.1
     ||p.selectedSlotIndex!==slot||latest?.typeId!==SUMMON_ITEM||latest.amount!==1||!liveRunner
+    ||!inBounds(p.location,snapshot.dimension,centerFor(snapshot.dimension))
     ||!outsideRunner(p.location,p.dimension.id,liveRunner,config.distance))throw Error('conditions changed before summon');
    if(JSON.stringify(latest.getLore())!==JSON.stringify(original.getLore())||latest.nameTag!==original.nameTag)throw Error('held item changed');
    for(let i=0;i<targets.length;i++)if(isDead(targets[i])||targets[i].dimension.id!==snapshot.dimension
-    ||!outsideRunner(spots[i],snapshot.dimension,liveRunner,config.distance)||!safeSummonSpot(p.dimension,spots[i],occupied.concat(spots.filter((_,j)=>i!==j))))throw Error('unsafe destination changed');
+    ||!outsideRunner(spots[i],snapshot.dimension,liveRunner,config.distance)||!safeSummonSpot(p.dimension,spots[i],occupied.concat(spots.filter((_,j)=>i!==j)),centerFor(snapshot.dimension)))throw Error('unsafe destination changed');
    latest.setDynamicProperty(RECEIPT,token);inv.setItem(slot,latest);marked=true;
    d.transaction=tx;save();
    for(let i=0;i<targets.length;i++){
     const currentRunner=world.getAllPlayers().find(q=>q.name===s.runner&&!isDead(q));
     if(s.phase!=='running'||s.config.features?.summon===false||s.round!==snapshot.round||isDead(p)||isDead(targets[i])||!currentRunner||p.dimension.id!==snapshot.dimension||targets[i].dimension.id!==snapshot.dimension
      ||!outsideRunner(p.location,snapshot.dimension,currentRunner,config.distance)||!outsideRunner(spots[i],snapshot.dimension,currentRunner,config.distance)
-     ||!safeSummonSpot(p.dimension,spots[i],[]))throw Error('conditions changed during summon');
+     ||!inBounds(p.location,snapshot.dimension,centerFor(snapshot.dimension))
+     ||!safeSummonSpot(p.dimension,spots[i],[],centerFor(snapshot.dimension)))throw Error('conditions changed during summon');
     move(targets[i],spots[i],snapshot.dimension,origins[i].rotation);
    }
    // A durable commit describes completed moves before consuming the marked, non-stackable item.

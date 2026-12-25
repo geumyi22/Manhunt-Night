@@ -1,11 +1,16 @@
 import {RECEIVER,newExtra,inBounds,closestFortress,hintReason} from './expansion-core.js';
+import {safeGroundAt} from './start-ground.js';
 import {FORTRESS_FLOOR_CELLS} from './fortress-map.js';
 import {borderCenter,validFortressWaypoint} from './world-compat.js';
 import {naturalFortressSpawn,fortressBrickEvidence,rememberAutoFortress,nearestAutoFortress} from './fortress-detect.js';
 
+const record=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
+const finitePoint=p=>[p?.x,p?.y,p?.z].every(Number.isFinite);
+const borderHazards=/^minecraft:(?:lava|flowing_lava|fire|soul_fire|magma|magma_block|powder_snow|campfire|soul_campfire|cactus|sweet_berry_bush|wither_rose|pointed_dripstone|portal|end_portal)$/;
+
 // Stable API implementation: no beta natural-structure detection dependency.
 export function createExpansion(world,system,state,api){
- const floorCells=new Set(FORTRESS_FLOOR_CELLS),cameras=new Map();let signal=null,nextBorderTick=0,nextBeamTick=0;
+ const floorCells=new Set(FORTRESS_FLOOR_CELLS),cameras=new Map(),blockedBorders=new Set();let signal=null,nextBorderTick=0,nextBeamTick=0;
  const {tell,inventory,ItemStack,report}=api;
  const alive=p=>!api.isDead(p);
  const playable=()=>['grace','running'].includes(state().phase);
@@ -14,7 +19,7 @@ export function createExpansion(world,system,state,api){
  const extra=()=>state().extra??=(newExtra());
  const enabled=key=>state().config.features?.[key]!==false;
  function clearCamera(p){if(!cameras.has(p.name))return;try{p.camera.clear();}catch(e){report('camera clear',e);}cameras.delete(p.name);}
- function clearAll(){for(const p of world.getAllPlayers())if(cameras.has(p.name))clearCamera(p);signal=null;nextBorderTick=0;nextBeamTick=0;}
+ function clearAll(){blockedBorders.clear();for(const p of world.getAllPlayers())if(cameras.has(p.name))clearCamera(p);signal=null;nextBorderTick=0;nextBeamTick=0;}
  function reset(){clearAll();state().extra=newExtra();}
  function joined(p){clearCamera(p);}
  function grantEnd(p){if(!enabled('endReward')||extra().endReward)return;const item=new ItemStack('minecraft:ender_eye',32),rest=inventory(p)?.addItem(item);if(rest)p.dimension.spawnItem(rest,p.location);extra().endReward=true;tell(p,'§d엔드 첫 입장 보상: 엔더의 눈 32개! 소지품이 가득 차면 발밑에 떨어집니다.');}
@@ -78,12 +83,46 @@ export function createExpansion(world,system,state,api){
    if(['minecraft:nether_brick','minecraft:nether_brick_stairs','minecraft:nether_brick_fence'].includes(type))return true;
   }return false;
  }
- function border(p){if(!enabled('borders'))return;const e=extra(),dim=p.dimension.id;const saved=e.safe[p.name]??=( {} );
-  if(inBounds(p.location,dim,borderCenter(state(),dim))){saved[dim]={x:p.location.x,y:p.location.y,z:p.location.z};return;}
-  // Roll back to a previously visited position, never blindly into an unloaded wall or lava.
-  const back=saved[dim];clearCamera(p);
-  if(back)p.teleport(back,{dimension:p.dimension});else p.teleport(state().start,{dimension:world.getDimension('overworld')});
-  const center=borderCenter(state(),dim),half=dim==='minecraft:nether'?625:5000;
+ function returnInside(p,dimension,point,isStart=false){
+  if(!finitePoint(point)||!inBounds(point,dimension.id,borderCenter(state(),dimension.id)))return false;
+  const x=Math.floor(point.x),y=Math.floor(point.y),z=Math.floor(point.z),range=dimension.heightRange;
+  if(range&&(y-1<range.min||y+1>=range.max))return false;
+  if(isStart){
+   if(!safeGroundAt(dimension,point,state().lobby))return false;
+  }else{
+   // Previously visited positions may be on narrow bridges. Only probe on
+   // a crossing, and let the engine check actual player collision at arrival.
+   try{
+    for(const dy of [-1,0,1]){
+     const block=dimension.getBlock({x,y:y+dy,z});
+     if(!block||borderHazards.test(block.typeId))return false;
+     if(dy===-1&&(block.isAir||/^minecraft:(?:air|cave_air|void_air)$/.test(block.typeId)))return false;
+    }
+   }catch{return false;}
+  }
+  try{return p.tryTeleport(point,{dimension,checkForBlocks:true,keepVelocity:false});}
+  catch(err){report('border return',err);return false;}
+ }
+ function border(p){
+  const e=extra(),dim=p.dimension.id,center=borderCenter(state(),dim),loc=p.location;
+  if(!record(e.safe))e.safe={};
+  // Names such as "__proto__" can also survive a JSON save/load round trip.
+  if(!Object.prototype.hasOwnProperty.call(e.safe,p.name)||!record(e.safe[p.name])){
+   Object.defineProperty(e.safe,p.name,{value:{},enumerable:true,writable:true,configurable:true});
+  }
+  const saved=e.safe[p.name];
+  if(finitePoint(loc)&&inBounds(loc,dim,center)){
+   saved[dim]={x:loc.x,y:loc.y,z:loc.z};blockedBorders.delete(p.name);return;
+  }
+  clearCamera(p);
+  const back=saved[dim];
+  if(!finitePoint(back)||!inBounds(back,dim,center))delete saved[dim];
+  if(!returnInside(p,p.dimension,saved[dim])&&!returnInside(p,world.getDimension('overworld'),state().start,true)){
+   if(!blockedBorders.has(p.name))tell(p,'§e안전한 경계 복귀 지점을 확인하지 못했습니다. 구역 안으로 이동해 주세요. 자동으로 다시 확인합니다.');
+   blockedBorders.add(p.name);return;
+  }
+  blockedBorders.delete(p.name);
+  const half=dim==='minecraft:nether'?625:5000;
   tell(p,`§e${dim==='minecraft:nether'?'네더':'월드'} 구역 경계: X [${center.x-half}, ${center.x+half}), Z [${center.z-half}, ${center.z+half})`);
  }
  function useReceiver(p){const s=state(),e=extra();if(!playable()||p.name!==s.runner||!alive(p)){tell(p,'수신기는 경기 중 러너만 사용할 수 있습니다.');return false;}

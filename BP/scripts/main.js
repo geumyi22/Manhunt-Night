@@ -6,7 +6,9 @@ import {findSafeGroundStart} from './start-ground.js';
 import {createRunnerRules,responsiblePlayer,MAX_WILD_RESPAWNS,wildRespawnBudget,wildRespawnsRemaining,hunterKilledRunner,damageByHunter} from './runner.js';
 import {createRunnerSpecial} from './runner-special.js';
 import {createSummon} from './summon.js';
-import {createTrackerCrafting} from './tracker-crafting.js';
+import {matchLimit,matchGoal,matchTitle,matchFormOptions,MODES,timedWinner} from './match.js';
+import {recordResult,recentResultsText,lastResultText,cleanRecentResults} from './results.js';
+import {recipeTimes,createTrackerCrafting} from './tracker-crafting.js';
 import {createTrackerDisplay,TRACKER_NAME} from './tracker-display.js';
 import {ActionFormData, ModalFormData, MessageFormData} from '@minecraft/server-ui';
 import {VERSION, MIN_PLAYERS, MAX_PLAYERS, ACTIVE, DIM_NAMES, TRACKER_UNLOCK_SECONDS, trackerUnlocked, normalizeConfig, featureOn, trackerMode, unlockAfter, newState, validateStart, tracking, targetFor, outcome, clock, teammateReadout} from './core.js';
@@ -37,7 +39,23 @@ function attempt(where,fn){try{return fn();}catch(e){report(where,e);return unde
 function tell(p,msg){attempt('message',()=>p.sendMessage(PREFIX+msg));}
 function say(msg){world.sendMessage(PREFIX+msg);}
 let lastSaved='';
-function save(){const next=JSON.stringify(s);if(next!==lastSaved){world.setDynamicProperty(KEY,next);lastSaved=next;}}
+// Dynamic property strings are limited. If a very large existing save runs out
+// of headroom, retire oldest recap rows before risking a transaction or wins.
+function savedBytes(text){
+  if(text.length<10500)return text.length*3;
+  let size=0;
+  for(const ch of text){const code=ch.codePointAt(0);size+=code<128?1:code<2048?2:code<=65535?3:4;}
+  return size;
+}
+function save(){
+  let next=JSON.stringify(s);
+  if(next===lastSaved)return;
+  while(savedBytes(next)>32000&&s.recentResults?.length){
+    s.recentResults.pop();next=JSON.stringify(s);
+  }
+  world.setDynamicProperty(KEY,next);
+  lastSaved=next;
+}
 function location(p){return {x:p.location.x,y:p.location.y,z:p.location.z};}
 function inventory(p){return p.getComponent('minecraft:inventory')?.container;}
 function isTracker(item){return item?.typeId.startsWith('mh:tracker_');}
@@ -45,6 +63,10 @@ function kitMark(){return `§8MH-STARTER-${s.round}`;}
 function isStarter(item){return item?.typeId==='minecraft:bread'&&item.getLore?.().includes(kitMark());}
 function starterStack(amount){const item=new ItemStack('minecraft:bread',amount);item.setLore([kitMark(),'§7맨헌트 시작 지급품']);return item;}
 function starterState(){if(!s.kit||s.kit.round!==s.round)s.kit={round:s.round,enabled:true,stored:{}};return s.kit;}
+function kitCount(kit,name){
+  const n=Object.prototype.hasOwnProperty.call(kit.stored,name)?kit.stored[name]:0;
+  return Number.isSafeInteger(n)&&n>0?n:0;
+}
 function hasPendingStarter(kit){return Object.values(kit.stored).some(n=>n>0);}
 // Only remove bread identifiable as this round's starting kit, never mined/crafted food.
 function takeStarter(p){const inv=inventory(p);if(!inv)return 0;let removed=0;
@@ -60,7 +82,7 @@ function kitOff(p){
   const kit=starterState();if(!kit.enabled){tell(p,'기본 지급품은 이미 꺼져 있습니다. /mh:kiton 으로 복구하세요.');return;}
   if(s.roster.some(n=>!find(n))){tell(p,'참가자 전원이 접속해 있어야 전체 지급품을 변경할 수 있습니다.');return;}
   kit.enabled=false;let removed=0;
-  for(const q of players().filter(member)){const n=takeStarter(q);kit.stored[q.name]=(kit.stored[q.name]??0)+n;removed+=n;}
+  for(const q of players().filter(member)){const n=takeStarter(q);kit.stored={...kit.stored,[q.name]:kitCount(kit,q.name)+n};removed+=n;}
   save();say(`${p.name}님이 전체 시작 지급품을 껐습니다. 제거한 빵 ${removed}개 · /mh:kiton 으로 남은 수량 복구`);
 }
 function kitOn(p){
@@ -70,7 +92,7 @@ function kitOn(p){
   const kit=starterState();if(kit.enabled&&!hasPendingStarter(kit)){tell(p,'기본 지급품이 이미 켜져 있습니다.');return;}
   kit.enabled=true;let returned=0;
   for(const q of players().filter(member)){
-    const n=kit.stored[q.name]??0;if(!n)continue;
+    const n=kitCount(kit,q.name);if(!n)continue;
     const inv=inventory(q);if(!inv)continue;
     const rest=inv.addItem(starterStack(n));const left=rest?.amount??0;
     kit.stored[q.name]=left;returned+=n-left;
@@ -79,7 +101,7 @@ function kitOn(p){
   save();say(`${p.name}님이 전체 시작 지급품을 켰습니다. 복구한 빵 ${returned}개${hasPendingStarter(kit)?' · 인벤토리 공간 부족으로 일부 보류':''}`);
 }
 function trackerReady(){if(!enabled('tracker'))return false;const mode=trackerMode(s.config);return mode==='random'?trackerCraft.ready():mode==='disabled'?false:s.seconds>=unlockAfter(s.config);}
-function trackerWait(){return clock(Math.max(0,(trackerMode(s.config)==='random'?s.config.trackerRevealMinutes*60:unlockAfter(s.config))-s.seconds));}
+function trackerWait(){return clock(Math.max(0,(trackerMode(s.config)==='random'?recipeTimes(s.config).reveal:unlockAfter(s.config))-s.seconds));}
 function removeEarlyTrackers(p){/* Eligibility is checked at use/display; items are never deleted to enforce a timer. */}
 function makeTool(type){const item=new ItemStack(type,1);
   // Both menu and crafted tracker are ordinary items: no inventory lock or free death retention.
@@ -133,7 +155,7 @@ function movement(p,enabled){p.inputPermissions.setPermissionCategory(InputPermi
 function heal(p){for(const e of p.getEffects())p.removeEffect(e.typeId);p.extinguishFire();runnerRules.sync(p,true);if(!runnerRules.eligible(p))p.addEffect('saturation',20,{amplifier:10,showParticles:false});}
 function clearPlayer(p){inventory(p)?.clearAll();const eq=p.getComponent('minecraft:equippable');for(const slot of [EquipmentSlot.Head,EquipmentSlot.Chest,EquipmentSlot.Legs,EquipmentSlot.Feet,EquipmentSlot.Offhand])eq?.setEquipment(slot);p.resetLevel();heal(p);}
 function teleport(p,loc){p.teleport(loc,{dimension:world.getDimension('overworld'),rotation:{x:0,y:0}});}
-function lobbyPlayer(p,clear=false){if(!s.lobby)return;runnerRules.clear(p);if(clear)clearPlayer(p);movement(p,true);p.setGameMode(GameMode.Adventure);teleport(p,s.lobby);if(s.worldMode!=='portable')p.setSpawnPoint({...s.lobby,dimension:world.getDimension('overworld')});stripTools(p);ensureMenu(p);}
+function lobbyPlayer(p,clear=false,keepTools=false){if(!s.lobby)return;runnerRules.clear(p);if(clear)clearPlayer(p);movement(p,true);p.setGameMode(GameMode.Adventure);teleport(p,s.lobby);if(s.worldMode!=='portable')p.setSpawnPoint({...s.lobby,dimension:world.getDimension('overworld')});if(!keepTools)stripTools(p);ensureMenu(p);}
 function titleAll(title,subtitle){for(const p of players())attempt('title',()=>p.onScreenDisplay.setTitle(title,{subtitle,stayDuration:60,fadeInDuration:5,fadeOutDuration:15}));}
 function sound(id){for(const p of players())attempt('sound',()=>p.playSound(id));}
 
@@ -261,44 +283,193 @@ function verifyStartBeforeRelease(){
   return true;
 }
 function activeRules(){const d=world.getDimension('overworld');world.gameRules.pvp=true;world.gameRules.keepInventory=Boolean(s.config.keepInventory);world.gameRules.doImmediateRespawn=true;world.gameRules.spawnRadius=0;world.gameRules.doDayLightCycle=true;world.gameRules.doMobSpawning=true;d.runCommand('gamerule playerwaypoints off');d.runCommand('difficulty normal');}
+// Ready marks intentionally live only for this connection and this set of rules.
+const readyNames=new Set(),compactHUD=new Set();
+let rulesRevision=0;
+function readyCallback(p){
+  const old=readyNames.has(p.name),revision=rulesRevision;
+  return ()=>{
+    if(rulesRevision!==revision||readyNames.has(p.name)!==old){
+      tell(p,'설정이나 준비 상태가 바뀌었습니다. /mh:brief 에서 다시 확인하세요.');return;
+    }
+    toggleReady(p);
+  };
+}
+function toggleHUD(p){
+  if(!compactHUD.delete(p.id))compactHUD.add(p.id);
+  tell(p,compactHUD.has(p.id)?'간결 HUD · 팀원 목록과 보조 문구를 숨깁니다. /mh:hud 로 복원하세요.':'기본 HUD로 복원했습니다.');
+}
+const waitingRoom=()=>s.phase==='lobby'||s.phase==='ended';
+const onlineNames=()=>players().map(q=>q.name);
+const pendingReady=names=>names.filter(name=>!readyNames.has(name));
+function clearReady(){
+  rulesRevision++;
+  if(readyNames.size)say('§e경기 설정이 바뀌어 준비 표시가 초기화됐습니다. /mh:brief 에서 확인하세요.');
+  readyNames.clear();
+}
+function toggleReady(p){
+  if(!loaded||!s.lobby||building||!waitingRoom()||!p.isValid||!find(p.name)){
+    tell(p,'준비 표시는 경기 전 로비에서만 변경할 수 있습니다.');return;
+  }
+  const names=onlineNames();
+  if(!readyNames.delete(p.name))readyNames.add(p.name);
+  say(`${p.name} · ${readyNames.has(p.name)?'§a준비 완료':'§e준비 취소'}§r  (${names.length-pendingReady(names).length}/${names.length})`);
+}
+function trackerSchedule(){
+  const c=s.config,mode=trackerMode(c);
+  if(!enabled('tracker')||mode==='disabled')return '추적 기능 OFF';
+  if(mode==='random'){
+    const times=recipeTimes(c);
+    return `제작법 ${clock(times.reveal)} · 자동 지급 ${c.trackerAutoGive?clock(times.auto):'OFF'}`;
+  }
+  return `${mode==='hud'?'HUD':'나침반'} 추적 · ${clock(unlockAfter(c))} 해금`;
+}
+function rulesSummary(){
+  return [
+    '§b'+matchTitle(s.config)+'§r  ·  도주 유예 '+s.config.grace+'초',
+    matchGoal(s.config),'러너가 최종 사망하면 헌터 승리',
+    '§e추적§r  '+trackerSchedule(),
+    `빵 ${s.config.food}개 · 인벤세이브 ${s.config.keepInventory?'ON':'OFF'} · 팀 피해 ${s.config.friendlyFire?'ON':'OFF'}`,
+    `야생 부활 ${enabled('wildRespawns')?s.config.wildRespawnBase:0}회 · 자동 정지 ${enabled('autoPause')?'ON':matchLimit(s.config)?'러너만':'OFF'}`
+  ].join('\n');
+}
+function lobbyRoster(names){
+  const wait=pendingReady(names);
+  return `§a준비 ${names.length-wait.length}/${names.length}§r · ${s.config.requireReady?'전원 필수':'선택'}\n`+
+    names.slice(0,MAX_PLAYERS).map(name=>(readyNames.has(name)?'§a✓ ':'§7○ ')+name+'§r').join('   ')+
+    (names.length>MAX_PLAYERS?'\n§c정식 경기는 최대 8명까지 가능합니다.§r':'');
+}
+async function showBriefing(p){
+  const lobby=waitingRoom(),names=onlineNames(),ready=readyCallback(p);
+  const detail=lobby ? lobbyRoster(names)+'\n러너  '+(s.choice||'무작위')+'\n§e시작 시 전원의 소지품·장비·경험치가 초기화됩니다.§r'
+    : `경과 ${clock(s.seconds)}${timeSuffix()}\n러너  ${s.runner} · 헌터 ${Math.max(0,s.roster.length-1)}명`;
+  const ui=new ActionFormData().title('경기 브리핑').body(rulesSummary()+'\n\n'+detail);
+  if(lobby)ui.button(readyNames.has(p.name)?'준비 취소':'§a준비 완료');
+  ui.button('닫기');
+  const r=await form(p,ui);
+  if(lobby&&r&&!r.canceled&&r.selection===0&&waitingRoom())ready();
+}
+async function resultsMenu(p){
+  await form(p,new ActionFormData().title('최근 경기 · 나의 전적').body(recentResultsText(s,p.name)).button('닫기'));
+}
+async function matchSetup(p){
+  if(!isHost(p)||!waitingRoom())return;
+  const c=s.config;
+  const ui=new ModalFormData().title('경기 모드 · 로비')
+    .dropdown('승리 조건',['클래식 · 시간 제한 없음','생존 · 시간 만료 시 러너 승리','스피드런 · 시간 만료 시 헌터 승리'],{defaultValueIndex:MODES.indexOf(c.matchMode)})
+    .slider('제한 시간 (분) · 클래식 제외',5,180,{valueStep:5,defaultValue:c.matchMinutes})
+    .toggle('시간제 추적 보정 · 공개 ⅓ / 자동 지급 ⅔ 이내',{defaultValue:c.scaleTracker})
+    .toggle('정식 경기 시작 전 전원 준비 필수',{defaultValue:c.requireReady});
+  const r=await form(p,ui);
+  if(!r||r.canceled||!isHost(p)||!waitingRoom()||s.config!==c)return;
+  const options=matchFormOptions(r.formValues);
+  if(!options){tell(p,'모드 설정을 확인해 주세요. 기존 값을 유지했습니다.');return;}
+  const next=normalizeConfig({...c,...options});
+  if(JSON.stringify(c)!==JSON.stringify(next)){s.config=next;clearReady();save();}
+  say(`§b${matchTitle(next)}§r · ${trackerSchedule()}\n${matchGoal(next)} · 준비 ${next.requireReady?'필수 /mh:ready':'선택'}`);
+}
+function timeSuffix(){
+  const limit=matchLimit(s.config);
+  if(!limit)return '';
+  const left=Math.max(0,limit-s.seconds);
+  return '  '+(left<=60?'§c':'§e')+'남은 '+clock(left)+'§r';
+}
+function confirmStart(p,practice=false){
+  if(!isHost(p)||!waitingRoom())return;
+  const group=JSON.stringify(onlineNames().sort());
+  const before=s.config,choice=s.choice;
+  const body=rulesSummary()+'\n\n'+(practice?'연습은 정식 기록에 포함되지 않습니다.':
+    lobbyRoster(onlineNames())+'\n접속한 전원이 참가합니다.')+'\n§c소지품·장비·경험치가 초기화됩니다.§r';
+  return confirm(p,practice?'혼자 연습':'경기 시작',body,()=>{
+    if(group!==JSON.stringify(onlineNames().sort())||before!==s.config||choice!==s.choice){
+      tell(p,'참가자 또는 설정이 바뀌었습니다. 다시 확인해 주세요.');return;
+    }
+    startRound(p,practice);
+  });
+}
+
+function blockedByCraft(p){
+  if(!s.trackerCraft?.pending)return false;
+  tell(p,'§e중단된 제작 거래를 관리자 메뉴에서 확인한 뒤 진행하세요. 기존 거래를 보존했습니다.');
+  return true;
+}
 function startRound(p,practice=false){
-  if(!isHost(p)||!['lobby','ended'].includes(s.phase))return;
+  if(!loaded||building||!s.lobby||!isHost(p)||!waitingRoom()||blockedByCraft(p))return;
   if(runnerSpecial.hasPending()&&!runnerSpecial.recover()){tell(p,'부활 거래 복구가 끝나야 진행할 수 있습니다.');return;}
   if(summon.hasPending()&&!summon.recover(true)){tell(p,'소집 복구가 끝나야 새 경기를 시작할 수 있습니다.');return;}
   if(s.dragonDefeated){tell(p,'드래곤이 처치된 월드입니다. 새 판은 원본 .mcworld를 다시 가져와 시작하세요.');return;}
   const names=players().map(q=>q.name);const runner=practice?p.name:(s.choice||names[Math.floor(Math.random()*names.length)]);
   if(names.some(name=>deadPlayers.has(name))){tell(p,'모든 참가자가 부활한 뒤 시작해 주세요.');return;}
   const error=validateStart(names,runner,practice);if(error){tell(p,error);return;}
+  const wait=pendingReady(names);
+  if(!practice&&s.config.requireReady&&wait.length){tell(p,'준비 대기 · '+wait.join(', ')+'  /mh:ready');return;}
+  if(players().some(q=>!q.isValid||!inventory(q))){tell(p,'아직 접속 중인 참가자가 있습니다. 잠시 후 다시 시도하세요.');return;}
   // Inspect the actual ground BEFORE clearing inventory, counting a round, or resetting transactions.
   const safeStart=s.worldMode==='portable'?portableStartFromTerrain():s.start;
   if(!safeStart){tell(p,'§c경기 시작 취소: 이 맵에서 안전한 지면 출발 위치를 찾지 못했습니다. 지형을 확인한 뒤 다시 시작해 주세요. 인벤토리·전적은 변경하지 않았습니다.');return;}
-  expansion.reset();s.start=safeStart;s.runner=runner;s.roster=names;s.round++;s.practice=practice;s.seconds=0;s.remaining=5;s.phase='countdown';s.routes={};s.deaths={};s.result='';s.runnerRespawns=0;s.runnerLifeBonus=0;runnerSpecial.reset();trackerDisplay.reset();summon.reset();s.runnerRespawning=false;s.pendingRunnerVictory=false;s.pendingOutcome=null;s.kit={round:s.round,enabled:true,stored:{}};
+  // Refuse a destructive transition if the world cannot store its round journal.
+  const before=JSON.parse(JSON.stringify(s));
+  s.resultCause='';expansion.reset();s.start=safeStart;s.runner=runner;s.roster=names;s.round++;s.practice=practice;s.seconds=0;s.remaining=5;s.phase='countdown';s.routes={};s.deaths={};s.result='';s.runnerRespawns=0;s.runnerLifeBonus=0;runnerSpecial.reset();trackerDisplay.reset();summon.reset();s.runnerRespawning=false;s.pendingRunnerVictory=false;s.pendingOutcome=null;s.kit={round:s.round,enabled:true,stored:{}};
   countdownDeadline=system.currentTick+100;countdownPausedTicks=undefined;gamePausedTicks=undefined;
-  trackerCraft.startRound();activeRules();world.setTimeOfDay(1000);world.getDimension('overworld').runCommand('weather clear');
-  for(const q of players()){clearPlayer(q);teleport(q,s.lobby);q.setSpawnPoint({...s.start,dimension:world.getDimension('overworld')});
-    if(s.config.food)inventory(q)?.addItem(starterStack(s.config.food));
-    // No menu, legacy tracker, or other out-of-game tools may enter the round.
-    stripMenus(q);applyPhase(q);}
-  save();say(`${practice?'§e연습 경기':'§a정식 경기'} §r| 러너 §b${runner}§r | 헌터 ${names.length-1}명`);
-  if(!practice&&enabled('tracker')&&['compass','hud'].includes(trackerMode(s.config)))say(`§e추적기: ${enabled('craftCompass')?'나침반 직접 제작':'나침반 없이 HUD 추적'} · ${unlockAfter(s.config)/60}분 후 해금!`);
+  trackerCraft.startRound();s.startIncomplete=true;
+  try{save();}catch(error){
+    s=before;countdownDeadline=0;report('start journal',error);
+    tell(p,'경기를 저장할 수 없어 시작을 취소했습니다. 소지품은 그대로입니다.');return;
+  }
+  readyNames.clear();
+  try{
+    activeRules();world.setTimeOfDay(1000);world.getDimension('overworld').runCommand('weather clear');
+    for(const q of players()){
+      clearPlayer(q);teleport(q,s.lobby);q.setSpawnPoint({...s.start,dimension:world.getDimension('overworld')});
+      if(s.config.food)inventory(q)?.addItem(starterStack(s.config.food));
+      stripMenus(q);applyPhase(q);
+    }
+    s.startIncomplete=false;save();
+  }catch(error){
+    report('round setup',error);s.startIncomplete=true;
+    pause('참가자 준비 중 오류가 발생했습니다. 상태를 확인한 뒤 로비로 초기화하세요.');return;
+  }
+  say(`${practice?'§e연습 경기':'§a정식 경기'} §r| 러너 §b${runner}§r | 헌터 ${names.length-1}명`);
+  say('§b'+matchTitle(s.config)+'§r · '+matchGoal(s.config));
+  if(!practice&&enabled('tracker')&&['compass','hud'].includes(trackerMode(s.config)))say(`§e추적기: ${enabled('craftCompass')?'나침반 직접 제작':'나침반 없이 HUD 추적'} · ${clock(unlockAfter(s.config))} 후 해금!`);
   say(enabled('kitControls')?'§7경기 시작 시 메뉴 아이템 제거 · 시작 지급품은 첫 1분 안에 /mh:kitoff, /mh:kiton 제어':'§7경기 시작 시 메뉴 아이템 제거 · 시작 지급품 제어 OFF');
   titleAll('§e5','잠시 후 러너 출발');sound('note.pling');
 }
+function mustWaitFor(name){
+  return enabled('autoPause')||s.phase==='countdown'||(s.phase==='grace'&&name!==s.runner)||
+    (!!matchLimit(s.config)&&name===s.runner);
+}
+function autoPauseNeeded(){
+  if(!enabled('autoPause')&&!['countdown','grace'].includes(s.phase))return !!matchLimit(s.config)&&!find(s.runner);
+  const online=new Set(onlineNames());
+  return s.roster.some(n=>!online.has(n)&&mustWaitFor(n));
+}
 function countdownTick(){
   if(!loaded||building||s.phase!=='countdown')return;
-  if(enabled('autoPause')&&s.roster.some(name=>!find(name))){pause('참가자 재접속 대기');return;}
+  if(autoPauseNeeded()){pause('참가자 재접속 대기');return;}
   const ticks=Math.max(0,countdownDeadline-system.currentTick);
-  if(ticks===0){releaseRunner();trackerCraft.second();expansion.second();save();return;}
+  if(ticks===0){releaseRunner();if(running()){trackerCraft.second();expansion.second();save();}return;}
   const remaining=Math.ceil(ticks/20);
   if(s.remaining!==remaining){s.remaining=remaining;save();titleAll(`§e${remaining}`,'잠시 후 러너 출발');sound('note.pling');}
 }
 function roundTimerTick(){
   if(!loaded||building||!s.lobby||!running())return;
+  if(s.pendingOutcome?.round===s.round){queueOutcome();return;}
   if(s.phase==='countdown'){countdownTick();return;}
+  if(s.pendingRunnerVictory)return;
   if(system.currentTick<nextGameSecondTick)return;
-  if(enabled('autoPause')&&s.roster.some(name=>!find(name))){pause('참가자 재접속 대기');return;}
+  if(autoPauseNeeded()){pause('참가자 재접속 대기');return;}
+  const limit=matchLimit(s.config);
   nextGameSecondTick+=20;s.seconds++;
-  if(s.phase==='grace'){s.remaining--;if(s.remaining<=0)releaseHunters();else if(s.remaining<=5)sound('note.pling');}
+  if(limit){
+    const left=limit-s.seconds;
+    if(left<=0){s.seconds=limit;queueOutcome(false,false,true);return;}
+    if(left===300||left===60||left===30||left===10||left<=5){
+      if(left>5)say('§e'+matchTitle(s.config)+' · 남은 시간 '+clock(left));
+      sound('note.pling');
+    }
+  }
+  if(s.phase==='grace'){s.remaining--;if(s.remaining<=0){releaseHunters();if(!running())return;}else if(s.remaining<=5)sound('note.pling');}
   if(enabled('tracker')&&trackerMode(s.config)!=='random'&&trackerMode(s.config)!=='disabled'&&unlockAfter(s.config)>0&&s.seconds===unlockAfter(s.config)){
     say(enabled('craftCompass')?'§a추적 해금! 직접 제작한 나침반을 들면 추적기로 전환됩니다.':'§a추적 해금! 헌터에게 자동 HUD 추적이 시작됩니다.');sound('random.levelup');}
   trackerCraft.second();expansion.second();save();
@@ -306,28 +477,45 @@ function roundTimerTick(){
 function releaseRunner(){if(!verifyStartBeforeRelease()){pause('안전한 지면 출발 위치를 확인할 수 없습니다. 월드의 지형과 청크를 확인하세요.');return;}countdownDeadline=0;countdownPausedTicks=undefined;nextGameSecondTick=system.currentTick+20;s.phase=s.config.grace?'grace':'running';s.remaining=s.config.grace;const r=find(s.runner);if(r&&!deadPlayers.has(r.name)){teleport(r,s.start);heal(r);}
   if(!s.config.grace){releaseHunters();return;}
   for(const p of players())applyPhase(p);save();titleAll('§b러너 출발!',`헌터 출발까지 ${s.remaining}초`);sound('random.levelup');}
-function releaseHunters(){if(!verifyStartBeforeRelease()){pause('헌터 출발 지점이 안전하지 않아 경기를 중단했습니다.');return;}s.phase='running';s.remaining=0;for(const p of players()){if(hunter(p)){teleport(p,s.start);heal(p);}applyPhase(p);}save();titleAll('§c추격 시작','러너는 엔더드래곤을, 헌터는 러너를!');sound('raid.horn');}
+function releaseHunters(){if(!verifyStartBeforeRelease()){pause('헌터 출발 지점이 안전하지 않아 경기를 중단했습니다.');return;}s.phase='running';s.remaining=0;for(const p of players()){if(hunter(p)){teleport(p,s.start);heal(p);}applyPhase(p);}save();titleAll('§c추격 시작',s.config.matchMode==='survival'?'시간이 끝날 때까지 살아남으세요!':'러너는 엔더드래곤을, 헌터는 러너를!');sound('raid.horn');}
 function pause(reason){if(!running())return;
   if(s.phase==='countdown'){countdownPausedTicks=Math.max(0,countdownDeadline-system.currentTick);s.remaining=Math.ceil(countdownPausedTicks/20);countdownDeadline=0;}
   else gamePausedTicks=Math.max(0,nextGameSecondTick-system.currentTick);
   trackerCraft.clearSessions();expansion.clearAll();s.previous=s.phase;s.phase='paused';for(const p of players())applyPhase(p);save();say('§e일시정지: '+reason);}
-function resume(p){if(!isHost(p)||s.phase!=='paused')return;const missing=s.roster.filter(n=>!find(n));if(missing.length){tell(p,'재접속 대기: '+missing.join(', '));return;}s.phase=s.previous;
+function resume(p){if(!isHost(p)||s.phase!=='paused')return;
+  if(s.startIncomplete){tell(p,'경기 준비가 완료되지 않았습니다. 참가자 소지품을 확인하고 로비로 초기화하세요.');return;}
+  if(s.pendingOutcome?.round===s.round){queueOutcome();return;}
+  const missing=s.roster.filter(n=>!find(n));if(missing.length){tell(p,'재접속 대기: '+missing.join(', '));return;}if(s.previous==='grace'&&s.remaining<=0){
+    // A failed hunter release has already charged the last second of grace.
+    if(!verifyStartBeforeRelease()){tell(p,'안전한 헌터 출발 위치를 확인할 수 없습니다.');return;}
+    s.phase='grace';nextGameSecondTick=system.currentTick+20;gamePausedTicks=undefined;
+    releaseHunters();return;
+  }
+  s.phase=s.previous;
   // Preserve sub-second ticks during a live pause; after reload retain the saved
   // integer remaining seconds, never reuse a previous world's absolute tick.
   if(s.phase==='countdown'){countdownDeadline=system.currentTick+(countdownPausedTicks??Math.max(0,Math.round(s.remaining*20)));countdownPausedTicks=undefined;}
   else {nextGameSecondTick=system.currentTick+(gamePausedTicks??20);gamePausedTicks=undefined;}
   for(const q of players())applyPhase(q);save();say('경기를 재개했습니다.');}
-function finish(winner){if(!running()&&s.phase!=='paused')return;trackerCraft.clearSessions();expansion.clearAll();runnerRules.clearAll();s.pendingOutcome=null;s.pendingRunnerVictory=false;s.runnerRespawning=false;s.phase='ended';s.result=winner==='runner'?'러너 승리':'헌터 승리';
-  if(winner==='runner')s.dragonDefeated=true;
-  if(!s.practice){for(const name of s.roster){if((winner==='runner')===(name===s.runner))s.wins[name]=(s.wins[name]||0)+1;}}
-  save();for(const p of players()){if(deadPlayers.has(p.name))continue;movement(p,true);p.setGameMode(GameMode.Adventure);heal(p);ensureMenu(p);}
-  titleAll(winner==='runner'?'§b러너 승리!':'§c헌터 승리!',`기록 ${clock(s.seconds)}${s.practice?' · 연습':''}`);sound('random.levelup');
-  say(`${s.result}! 경기 시간 ${clock(s.seconds)}. 메뉴에서 로비로 돌아갈 수 있습니다.`);
+function increment(table,name){
+  const old=Object.prototype.hasOwnProperty.call(table,name)?table[name]:0;
+  Object.defineProperty(table,name,{value:(Number.isSafeInteger(old)&&old>=0?old:0)+1,enumerable:true,writable:true,configurable:true});
 }
-function queueOutcome(runnerDied=false,dragonDied=false){
-  if(runnerDied||dragonDied){
+function finish(winner,cause=winner==='runner'?'dragon':'death'){
+  if(!running()&&s.phase!=='paused')return;
+  s.resultCause=cause;
+  recordResult(s,winner);
+  trackerCraft.clearSessions();expansion.clearAll();runnerRules.clearAll();s.pendingOutcome=null;s.pendingRunnerVictory=false;s.runnerRespawning=false;s.phase='ended';s.result=winner==='runner'?'러너 승리':'헌터 승리';
+  if(cause==='dragon')s.dragonDefeated=true;
+  if(!s.practice){for(const name of s.roster){if((winner==='runner')===(name===s.runner))increment(s.wins,name);}}
+  save();for(const p of players()){if(deadPlayers.has(p.name))continue;movement(p,true);p.setGameMode(GameMode.Adventure);if(member(p))heal(p);ensureMenu(p);}
+  titleAll(winner==='runner'?'§b러너 승리!':'§c헌터 승리!',`기록 ${clock(s.seconds)}${s.practice?' · 연습':''}`);sound('random.levelup');
+  say(`${s.result}! ${cause==='timeout'?'제한 시간 종료 · ':''}경기 시간 ${clock(s.seconds)}. ${s.practice?'연습 경기입니다.':'/mh:history 에서 경기 기록 확인'}`);
+}
+function queueOutcome(runnerDied=false,dragonDied=false,timeout=false){
+  if(runnerDied||dragonDied||timeout){
     const pending=s.pendingOutcome?.round===s.round?s.pendingOutcome:{round:s.round,runnerDied:false,dragonDied:false};
-    pending.runnerDied||=runnerDied;pending.dragonDied||=dragonDied;s.pendingOutcome=pending;save();
+    pending.runnerDied||=runnerDied;pending.dragonDied||=dragonDied;if(timeout)pending.timeout=true;s.pendingOutcome=pending;save();
   }
   const pending=s.pendingOutcome;
   if(!pending||pending.round!==s.round||(!running()&&s.phase!=='paused')||resolving===pending)return;
@@ -338,43 +526,68 @@ function queueOutcome(runnerDied=false,dragonDied=false){
     if(s.pendingOutcome!==pending||pending.round!==s.round||(!running()&&s.phase!=='paused'))return;
     if(pending.dragonDied&&s.runnerRespawning&&!pending.runnerDied)s.pendingRunnerVictory=true;
     const winner=outcome(pending.runnerDied,pending.dragonDied,!pending.runnerDied&&!s.runnerRespawning&&!deadPlayers.has(s.runner));
-    s.pendingOutcome=null;if(winner)finish(winner);else save();
+    // Resolve one journal per round. A final death wins ties, then a dragon kill,
+    // including a kill already waiting for a permitted respawn, then the timer.
+    const expired=pending.timeout?timedWinner(s.config,s.seconds):null;
+    s.pendingOutcome=null;
+    if(winner)finish(winner);
+    else if(expired&&!s.pendingRunnerVictory)finish(expired,'timeout');
+    else save();
   });
 }
-function reset(p){if(!isHost(p))return;if(runnerSpecial.hasPending()&&!runnerSpecial.recover()){tell(p,'부활 거래 복구가 끝나야 진행할 수 있습니다.');return;}
-  if(summon.hasPending()&&!summon.recover(true)){tell(p,'소집 복구가 끝나야 초기화할 수 있습니다.');return;}trackerCraft.reset();expansion.reset();runnerRules.clearAll();s.runnerRespawns=0;s.runnerLifeBonus=0;runnerSpecial.reset();trackerDisplay.reset();summon.reset();s.runnerRespawning=false;s.pendingRunnerVictory=false;s.pendingOutcome=null;s.phase='lobby';s.roster=[];s.seconds=0;s.remaining=0;s.routes={};s.practice=false;s.kit=null;pendingKits.clear();
-  for(const q of players())if(!deadPlayers.has(q.name))lobbyPlayer(q,true);save();say('로비로 돌아왔습니다. 경기 상태와 소지품이 초기화되었습니다. 지형은 유지됩니다.');}
+function reset(p){if(!loaded||!isHost(p)||blockedByCraft(p))return;if(runnerSpecial.hasPending()&&!runnerSpecial.recover()){tell(p,'부활 거래 복구가 끝나야 진행할 수 있습니다.');return;}
+  if(summon.hasPending()&&!summon.recover(true)){tell(p,'소집 복구가 끝나야 초기화할 수 있습니다.');return;}
+  const participants=new Set(s.roster);
+  readyNames.clear();s.startIncomplete=false;trackerCraft.reset();expansion.reset();runnerRules.clearAll();s.runnerRespawns=0;s.runnerLifeBonus=0;runnerSpecial.reset();trackerDisplay.reset();summon.reset();s.runnerRespawning=false;s.pendingRunnerVictory=false;s.pendingOutcome=null;s.phase='lobby';s.runner=s.choice;s.result='';s.resultCause='';s.roster=[];s.seconds=0;s.remaining=0;s.routes={};s.practice=false;s.kit=null;pendingKits.clear();
+  for(const q of players())if(!deadPlayers.has(q.name))lobbyPlayer(q,participants.has(q.name),!participants.has(q.name));save();say('로비로 돌아왔습니다. 경기 상태와 참가자의 소지품이 초기화되었습니다. 지형은 유지됩니다.');}
 
-async function form(p,f){if(openForms.has(p.id))return null;openForms.add(p.id);try{return await f.show(p);}catch(e){report('form',e);return null;}finally{openForms.delete(p.id);}}
+async function form(p,f){if(openForms.has(p.id))return null;openForms.add(p.id);try{
+  const round=s.round,phase=s.phase,host=s.host;
+  const result=await f.show(p);
+  if(!p.isValid||round!==s.round||phase!==s.phase||host!==s.host)return null;
+  return result;
+}catch(e){report('form',e);return null;}finally{openForms.delete(p.id);}}
 async function confirm(p,title,body,action){const r=await form(p,new MessageFormData().title(title).body(body).button1('취소').button2('확인'));if(r&&!r.canceled&&r.selection===1)action();}
 async function showMenu(p){
-  if(!loaded)return;
+  if(!loaded||!p.isValid)return;
   if(!s.lobby){initializePlayer(p);return;}
   const status={lobby:'대기실',countdown:'출발 준비',grace:'러너 도주 중',running:'추격 중',paused:'일시정지',ended:s.result}[s.phase];
-  const f=new ActionFormData().title('§lMANHUNT NIGHT').body(`§b${status}§r  ·  ${clock(s.seconds)}\n러너: ${s.runner||'시작 시 무작위'}\n접속 ${players().length}명 · 관리자 ${s.host}\n\n§7Stable v1.7.5 · 지면 출발 보정\n§7게임 중 메뉴 아이템 없음 · /mh:menu 사용\n§7시작 지급품: /mh:kitoff · /mh:kiton (누구나 전원 적용)`);
+  const names=onlineNames(),idle=waitingRoom(),last=idle?lastResultText(s):'';
+  const summary=idle?'러너 '+(s.choice||'무작위')+' · 준비 '+(names.length-pendingReady(names).length)+'/'+names.length+(s.config.requireReady?' (필수)':''):
+    '러너 '+s.runner+' · '+clock(s.seconds)+timeSuffix();
+  const f=new ActionFormData().title('§lMANHUNT NIGHT').body(
+    `§b${status}§r  ·  ${matchTitle(s.config)}\n${summary}\n접속 ${names.length}명 · 관리자 ${s.host}\n`+
+    (last?'\n'+last+'\n':'')+'\n§7v1.8.0 Stable  ·  /mh:brief  ·  /mh:history');
   const actions=[];const add=(label,fn)=>{f.button(label);actions.push(fn);};
   if(isHost(p)){
     if(['lobby','ended'].includes(s.phase)){
-      add(`§a▶  경기 시작 · ${MIN_PLAYERS}~${MAX_PLAYERS}명`,()=>confirm(p,'경기 시작','접속한 전원이 참가합니다. 소지품·장비·경험치를 초기화하고 시작합니다.',()=>startRound(p)));
+      add(`§a▶  경기 시작 · ${MIN_PLAYERS}~${MAX_PLAYERS}명`,()=>confirmStart(p));
+      add('§b경기 모드 · 시간 · 전원 준비',()=>matchSetup(p));
       add('러너 선택 / 무작위',()=>selectRunner(p));add('§b게임 설정 · 기능별 ON/OFF',()=>settings(p));
-      if(players().length===1)add('혼자 연습 · 러너',()=>confirm(p,'혼자 연습','시작·도주·사망·승패 흐름을 연습합니다. 소지품이 초기화되며 전적에는 반영되지 않습니다.',()=>startRound(p,true)));
+      if(players().length===1)add('혼자 연습 · 러너',()=>confirmStart(p,true));
     }
     if(running())add('일시정지',()=>pause('관리자 요청'));
-    if(s.phase==='paused')add('§a경기 재개',()=>resume(p));
-    if(s.phase!=='lobby')add('로비로 / 경기 초기화',()=>confirm(p,'경기 초기화','모두 로비로 이동하고 소지품·장비·경험치가 초기화됩니다. 지형·상자·드래곤은 복원되지 않습니다.',()=>reset(p)));
+    if(s.phase==='paused'&&!s.startIncomplete)add('§a경기 재개',()=>resume(p));
+    if(s.phase!=='lobby')add('로비로 / 경기 초기화',()=>confirm(p,'경기 초기화','모두 로비로 이동하고 경기 참가자의 소지품·장비·경험치가 초기화됩니다. 지형·상자·드래곤은 복원되지 않습니다.',()=>reset(p)));
   }
+  if(idle)add(readyNames.has(p.name)?'준비 취소':'§a준비 완료 · /mh:ready',readyCallback(p));
+  add('경기 브리핑 · 규칙과 참가자',()=>showBriefing(p));
+  add(compactHUD.has(p.id)?'기본 HUD로 복원':'간결 HUD · 팀원 목록 숨기기',()=>toggleHUD(p));
+  add('최근 5경기 · 나의 전적',()=>resultsMenu(p));
   if(isHost(p))add('다른 맵 / 네더 요새 좌표 관리',()=>fortressSetup(p));
   if(s.phase==='ended')add('로비로 이동',()=>lobbyPlayer(p,false));
   if(isHost(p)&&s.trackerCraft?.pending)add('중단된 제작 거래 확인 / 복구',()=>recoverCraft(p));
   if(isHost(p)&&summon.hasPending())add('중단된 소집 복구',()=>recoverSummon(p));
   if(isHost(p)&&runnerSpecial.hasPending())add('중단된 부활 거래 확인',()=>recoverRevive(p));
-  if(hunter(p)){add('추적기 제작법 / 진행도',()=>recipeMenu(p));add('재료 투척 제작 모드 켜기 / 끄기',()=>trackerCraft.toggle(p));}
+  if(!idle&&hunter(p)&&trackerMode(s.config)==='random'&&enabled('tracker')){add('추적기 제작법 / 진행도',()=>recipeMenu(p));add('재료 투척 제작 모드 켜기 / 끄기',()=>trackerCraft.toggle(p));}
   add('러너 패시브 / 부활 / 접근 알림',()=>runnerHelp(p));
   add('구역 / 요새 안내 / 수신기',()=>expansionHelp(p));
   add('규칙 / 추적 사용법',()=>help(p));add('전적 / 진단',()=>diagnostics(p));
   const r=await form(p,f);if(r&&!r.canceled)await actions[r.selection]?.();
 }
-async function selectRunner(p){const names=players().map(q=>q.name), f=new ActionFormData().title('러너 선택').body('한 명이 러너, 나머지는 모두 헌터입니다.').button('매 경기 무작위');names.forEach(n=>f.button(n));const r=await form(p,f);if(r&&!r.canceled&&isHost(p)&&['lobby','ended'].includes(s.phase)){s.choice=r.selection===0?'':names[r.selection-1];s.runner=s.choice;save();tell(p,'러너: '+(s.choice||'무작위'));}}
+async function selectRunner(p){const names=players().map(q=>q.name), f=new ActionFormData().title('러너 선택').body('한 명이 러너, 나머지는 모두 헌터입니다.').button('매 경기 무작위');names.forEach(n=>f.button(n));const r=await form(p,f);if(r&&!r.canceled&&isHost(p)&&['lobby','ended'].includes(s.phase)){if(!Number.isInteger(r.selection)||r.selection<0||r.selection>names.length)return;
+  const pick=r.selection===0?'':names[r.selection-1];if(pick&&!find(pick)){tell(p,'선택한 러너가 퇴장했습니다.');return;}
+  if(pick!==s.choice)clearReady();s.choice=pick;if(s.phase==='lobby')s.runner=pick;save();tell(p,'다음 러너 · '+(pick||'무작위'));}}
 // Sectioned forms avoid giant mobile dialogs. Changes apply to the NEXT round only.
 const GROUPS=[
   {title:'① 기본 경기 / 지급품',fields:[
@@ -421,21 +634,23 @@ async function settingsSection(p,index){
   if(!r||r.canceled||!isHost(p)||!['lobby','ended'].includes(s.phase))return;
   if(!Array.isArray(r.formValues)||r.formValues.length!==group.fields.length){tell(p,'잘못된 설정 응답입니다. 변경되지 않았습니다.');return;}
   const next=normalizeConfig(s.config);
-  group.fields.forEach(([kind,key,_label,min,max,step],i)=>{
+  try{group.fields.forEach(([kind,key,_label,min,max,step],i)=>{
     const value=r.formValues[i];
+    if(typeof value!==(kind==='slider'?'number':'boolean'))throw Error('설정 형식 오류');
     if(kind==='feature')next.features[key]=Boolean(value);
     else if(kind==='bool')next[key]=Boolean(value);
     else {const n=Number(value);if(!Number.isFinite(n)||n<Number(min)||n>Number(max)||((n-Number(min))%Number(step))!==0)throw Error('설정 값 범위 오류: '+key);next[key]=n;}
-  });
+  });}catch{tell(p,'잘못된 설정값입니다. 기존 설정을 유지했습니다.');return;}
   if(index===1&&next.trackerMode!=='random')next.trackerMode=next.features.craftCompass?'compass':'hud';
+  if(JSON.stringify(next)!==JSON.stringify(s.config))clearReady();
   s.config=next;world.gameRules.keepInventory=next.keepInventory;save();
   if(group.fields.some(field=>field[1]==='lobbyMenuItem'))for(const q of players())enabled('lobbyMenuItem')?ensureMenu(q):stripMenus(q);
   tell(p,`${group.title} 설정 저장 완료. 다음 경기부터 적용됩니다.`);
 }
-async function help(p){await form(p,new ActionFormData().title('맨헌트 규칙 · v1.7.5').body(
-  '§b승패§r: 러너가 살아 있는 동안 엔더 드래곤이 죽으면 러너 승리, 러너의 최종 사망은 헌터 승리입니다. 이 핵심 규칙은 끌 수 없습니다.\n\n§e옵션 기능§r: 로비에서 관리자 → 게임 설정 → ①기본 경기, ②추적/헌터, ③러너, ④월드, ⑤수신기 항목별로 ON/OFF. 다음 경기부터 적용됩니다.\n\n§e추적§r: 새 월드는 20분에 헌터에게 무작위 제작법 공개, 순서대로 투척해 팀 공동 제작, 미완성 팀은 40분에 1인 1개 지급합니다. /mh:trackerrecipe · /mh:craft. 분실 시 기본 재지급 없음. 기존 월드는 저장된 추적 방식을 유지하며 설정에서 변경합니다.\n\n§a러너§r: 추가 체력, 포만감, 도주 유예 버프, 야생 사망 기본 2회 부활, 4단계 접근 경보를 각각 끌 수 있습니다. 부활을 끄면 첫 사망에 패배합니다.\n\n§d추가 기능§r: 경계 제한, 요새 힌트, 엔드 보상, 수신기(카메라/광선 분리), 자동 일시정지, 시작 지급품 제어를 설정할 수 있습니다.\n\n경기 중 메뉴 아이템은 제거되고 /mh:menu 명령어로 관리 메뉴를 열 수 있습니다. 지급품 제어가 켜져 있다면 /mh:kitoff · /mh:kiton을 이용하세요.\n\n새로운 지형·드래곤으로 다시 시작하려면 원본 .mcworld를 새로 가져오세요.').button('확인'));}
+async function help(p){await form(p,new ActionFormData().title('맨헌트 규칙 · v1.8.0 Stable').body(
+  '§b승패§r  러너가 살아 있을 때 드래곤이 죽으면 러너 승리, 러너 최종 사망 시 헌터 승리입니다. 클래식은 무제한, 생존은 시간 만료 시 러너 승리, 스피드런은 시간 만료 시 헌터 승리입니다. /mh:brief 에서 이번 규칙과 실제 추적 시점을 확인하세요.\n\n§e옵션 기능§r: 로비에서 관리자 → 게임 설정 → ①기본 경기, ②추적/헌터, ③러너, ④월드, ⑤수신기 항목별로 ON/OFF. 다음 경기부터 적용됩니다.\n\n§e추적§r: 클래식 기본 설정은 20분에 헌터에게 무작위 제작법 공개, 순서대로 투척해 팀 공동 제작, 미완성 팀은 40분에 1인 1개 지급합니다. /mh:trackerrecipe · /mh:craft. 분실 시 기본 재지급 없음. 기존 월드는 저장된 추적 방식을 유지하며 설정에서 변경합니다.\n\n§a러너§r: 추가 체력, 포만감, 도주 유예 버프, 야생 사망 기본 2회 부활, 4단계 접근 경보를 각각 끌 수 있습니다. 부활을 끄면 첫 사망에 패배합니다.\n\n§d추가 기능§r: 경계 제한, 요새 힌트, 엔드 보상, 수신기(카메라/광선 분리), 자동 일시정지, 시작 지급품 제어를 설정할 수 있습니다.\n\n경기 중 메뉴 아이템은 제거되고 /mh:menu 명령어로 관리 메뉴를 열 수 있습니다. 지급품 제어가 켜져 있다면 /mh:kitoff · /mh:kiton을 이용하세요.\n\n새로운 지형·드래곤으로 다시 시작하려면 원본 .mcworld를 새로 가져오세요.').button('확인'));}
 async function diagnostics(p){const wins=Object.entries(s.wins).map(([n,v])=>`${n}: ${v}승`).join('\n')||'아직 정식 경기 기록이 없습니다.';
-  const r=await form(p,new ActionFormData().title('전적 / 상태').body(`버전 ${VERSION} · 정식 API\n상태 ${s.phase} · ${s.practice?'연습':'정식'}\n현재 경기 ${s.round} · 시간 ${clock(s.seconds)}\n${wins}\n\n시작 좌표 ${s.start?`${Math.floor(s.start.x)}, ${Math.floor(s.start.y)}, ${Math.floor(s.start.z)}`:'준비 중'}\n감지된 오류 ${lastErrors.size}개`).button('확인').button('추적기 표시 점검 (10초)'));
+  const r=await form(p,new ActionFormData().title('전적 / 상태').body(`버전 ${VERSION} Stable · 정식 API\n상태 ${s.phase} · ${s.practice?'연습':'정식'}\n현재 경기 ${s.round} · 시간 ${clock(s.seconds)}\n${wins}\n\n시작 좌표 ${s.start?`${Math.floor(s.start.x)}, ${Math.floor(s.start.y)}, ${Math.floor(s.start.z)}`:'준비 중'}\n감지된 오류 ${lastErrors.size}개`).button('확인').button('추적기 표시 점검 (10초)'));
   if(r&&!r.canceled&&r.selection===1){
     if(!['lobby','ended'].includes(s.phase)&&!trackerReady()){tell(p,`추적기 개방까지 ${trackerWait()} 남았습니다. 경기 중에는 미리 테스트할 수 없습니다.`);return;}
     const origin=location(p);tell(p,'10초 동안 가상 표식 방향을 화면에 표시합니다. 테스트로 추적기를 지급하지 않습니다.');
@@ -446,32 +661,37 @@ async function diagnostics(p){const wins=Object.entries(s.wins).map(([n,v])=>`${
 
 function drawTracker(p,target,label,test=false,team=''){const t=tracking(p.location,p.getRotation().y,target);const inv=inventory(p);if(!inv)return;const item=inv.getItem(p.selectedSlotIndex);if(!isTracker(item))return;
   trackerDisplay.update(p,target);
-  p.onScreenDisplay.setActionBar(`${label} §f${t.arrow} ${t.distance}m §7| 높이 ${t.dy>=0?'+':''}${t.dy} §8| ${test?'TEST':clock(s.seconds)}${team?'\n§a팀원 §f'+team:''}`);}
-function updateHUD(p){if(!s.lobby||deadPlayers.has(p.name))return;
+  p.onScreenDisplay.setActionBar(`${label} §f${t.arrow} ${t.distance}m §7| 높이 ${t.dy>=0?'+':''}${t.dy} §8| ${test?'TEST':clock(s.seconds)}${timeSuffix()}${team?'\n§a팀원 §f'+team:''}`);}
+function updateHUD(p,online){if(!s.lobby||deadPlayers.has(p.name))return;
   if(hunter(p)&&trackerReady()&&running())upgradeHeldCompass(p);
   const inv=inventory(p),held=inv?.getItem(p.selectedSlotIndex),tool=held?.typeId===MENU&&['lobby','ended'].includes(s.phase);
   // Private hunter-only teammate directions. No use of the global player locator bar (which leaks the runner).
-  const team=hunter(p)&&enabled('teammateHud')?teammateReadout(p,players(),s.roster,s.runner,dimName):'';
-  const withTeam=msg=>msg+(team?'\n§a팀원 §f'+team:'');
+  const compact=compactHUD.has(p.id);
+  const team=!compact&&s.phase!=='paused'&&s.phase!=='ended'&&s.phase!=='countdown'&&hunter(p)&&enabled('teammateHud')?teammateReadout(p,online,s.roster,s.runner,dimName):'';
+  const withTeam=msg=>msg+timeSuffix()+(team?'\n§a팀원 §f'+team:'');
   const bar=msg=>p.onScreenDisplay.setActionBar(withTeam(msg));
   const was=sneaking.get(p.id)||false;sneaking.set(p.id,p.isSneaking);
   if(tool&&p.isSneaking&&!was)system.run(()=>showMenu(p));
-  if(s.phase==='lobby'||s.phase==='ended'){p.onScreenDisplay.setActionBar(`§bMANHUNT NIGHT §7| ${s.phase==='lobby'?'친구를 초대하고 메뉴에서 시작':s.result} §7| /mh:menu · /mh:item`);return;}
-  if(s.phase==='paused'){p.onScreenDisplay.setActionBar('§e일시정지 §7| 전원 재접속 후 관리자가 재개');return;}
-  if(!member(p)){p.onScreenDisplay.setActionBar(`§7관전 중 · ${clock(s.seconds)}`);return;}
+  if(waitingRoom()){
+    const count=online.reduce((n,q)=>n+Number(readyNames.has(q.name)),0);
+    const action=readyNames.has(p.name)?'§a준비 완료':'§e/mh:ready';
+    p.onScreenDisplay.setActionBar(`§b${s.phase==='ended'?s.result:matchTitle(s.config)} §7| 준비 ${count}/${online.length} · ${action} §7| /mh:menu`);return;
+  }
+  if(s.phase==='paused'){p.onScreenDisplay.setActionBar(s.startIncomplete?'§c경기 준비 중단 · 관리자 확인 필요':'§e일시정지 §7| 전원 재접속 후 관리자가 재개'+timeSuffix());return;}
+  if(!member(p)){p.onScreenDisplay.setActionBar(`§7관전 중 · ${clock(s.seconds)}${timeSuffix()}`);return;}
   if(s.phase==='countdown'){p.onScreenDisplay.setActionBar(`§e${s.remaining}초 후 시작 §7| ${p.name===s.runner?'러너':'헌터'}`);return;}
-  if(s.phase==='grace'&&hunter(p)){bar(`§c헌터 대기 §f${s.remaining}초 §7| 러너 도주 중${enabled('tracker')?' · 추적 해금 '+trackerWait()+' 후':' · 추적 기능 OFF'}`);return;}
-  if(hunter(p)&&enabled('tracker')&&trackerMode(s.config)==='random'&&!trackerReady()){bar(s.config.trackerProgress?craftHUD():'§c헌터 §7| 제작법: /mh:trackerrecipe');return;}
+  if(s.phase==='grace'&&hunter(p)){bar(compact?'§c추격까지 '+s.remaining+'초':`§c헌터 대기 §f${s.remaining}초 §7| 러너 도주 중${enabled('tracker')&&trackerMode(s.config)!=='disabled'?' · '+trackerSchedule():' · 추적 기능 OFF'}`);return;}
+  if(hunter(p)&&enabled('tracker')&&trackerMode(s.config)==='random'&&!trackerReady()){bar(s.config.trackerProgress?craftHUD(compact):'§c헌터 §7| 제작법: /mh:trackerrecipe');return;}
   if(hunter(p)&&trackerMode(s.config)==='disabled'){bar('§c헌터 §7| 무작위 추적 기능 OFF');return;}
   if(hunter(p)&&enabled('tracker')&&!trackerReady()){bar(`§c헌터 §7| 추적 해금까지 §e${trackerWait()} §7· ${enabled('craftCompass')?'나침반 직접 제작':'자동 추적 예정'}`);return;}
-  const r=find(s.runner);
+  const r=online.find(q=>q.name===s.runner);
   if(hunter(p)&&trackerReady()&&(trackerMode(s.config)==='hud'||isTracker(held))){
     const target=targetFor(p.dimension.id,r?{dimension:r.dimension.id,location:r.location}:null,enabled('lastKnown')?s.routes:{});
     if(target){
       if(trackerMode(s.config)!=='hud')drawTracker(p,target,target.live?'§c러너':'§e마지막 위치 · 러너 '+(r?dimName(r.dimension.id):'접속 대기'),false,team);
       else {const t=tracking(p.location,p.getRotation().y,target);bar(`${target.live?'§c러너':'§e마지막 위치 · 러너 '+(r?dimName(r.dimension.id):'접속 대기')} §f${t.arrow} ${t.distance}m §7| 높이 ${t.dy>=0?'+':''}${t.dy} §8| ${clock(s.seconds)}`);}
     }else bar(`§e이 차원에 추적 정보 없음${enabled('dimensionNotice')?' §7| 러너: '+(r?dimName(r.dimension.id):'접속 대기'):''}`);
-  }else bar(`${p.name===s.runner?'§b러너':'§c헌터'} §f${clock(s.seconds)} §7| ${s.phase==='grace'?`도주 유예 ${s.remaining}초`:hunter(p)?(enabled('tracker')?'러너 추적기를 들면 추적':'추적 기능 OFF'):`목표: 엔더드래곤 · 야생 부활 ${wildRespawnsRemaining(s)}회`}`);
+  }else bar(`${p.name===s.runner?'§b러너':'§c헌터'} §f${clock(s.seconds)} §7| ${s.phase==='grace'?`도주 유예 ${s.remaining}초`:hunter(p)?(enabled('tracker')?'러너 추적기를 들면 추적':'추적 기능 OFF'):`${compact?'':s.config.matchMode==='survival'?'생존 · ':'드래곤 처치 · '}부활 ${wildRespawnsRemaining(s)}회`}`);
 }
 
 system.beforeEvents.startup.subscribe(e=>{
@@ -482,6 +702,10 @@ system.beforeEvents.startup.subscribe(e=>{
   const reg=e.customCommandRegistry;
   /** @type {Array<[string,string,CommandPermissionLevel,(p:Player)=>unknown]>} */
   const commands = [
+    ['mh:ready','경기 전 준비 완료 / 취소',CommandPermissionLevel.Any,p=>toggleReady(p)],
+    ['mh:hud','내 화면 기본 / 간결 HUD 전환',CommandPermissionLevel.Any,p=>toggleHUD(p)],
+    ['mh:brief','경기 규칙과 준비 현황',CommandPermissionLevel.Any,p=>showBriefing(p)],
+    ['mh:history','정식 경기 기록과 내 전적',CommandPermissionLevel.Any,p=>resultsMenu(p)],
     ['mh:craft','헌터 투척 제작 모드 전환',CommandPermissionLevel.Any,p=>trackerCraft.toggle(p)],
     ['mh:trackerrecipe','헌터 추적기 제작법과 진행도',CommandPermissionLevel.Any,p=>recipeMenu(p)],
     ['mh:menu','맨헌트 메뉴',CommandPermissionLevel.Any,p=>showMenu(p)],
@@ -494,22 +718,28 @@ system.beforeEvents.startup.subscribe(e=>{
   ];
   for(const [name,desc,level,fn] of commands)reg.registerCommand({name,description:desc,permissionLevel:level,cheatsRequired:false},origin=>{
     const p=origin.sourceEntity;if(!(p instanceof Player))return {status:CustomCommandStatus.Failure,message:'플레이어만 사용할 수 있습니다.'};
-    system.run(()=>attempt(name,()=>fn(p)));return {status:CustomCommandStatus.Success};
+    system.run(()=>{if(!loaded||!p.isValid)return;attempt(name,()=>fn(p));});return {status:CustomCommandStatus.Success};
   });
 });
 world.afterEvents.worldLoad.subscribe(()=>{
-  try{const raw=world.getDynamicProperty(KEY);if(typeof raw==='string'){const stored=JSON.parse(raw);if(stored.schema!==1)throw Error('지원하지 않는 저장 형식');s={...newState(),...stored,config:normalizeConfig(stored.config,true)};}
+  try{const raw=world.getDynamicProperty(KEY);if(raw!==undefined&&typeof raw!=='string')throw Error('잘못된 저장 형식');
+    if(typeof raw==='string'){const stored=JSON.parse(raw);if(stored.schema!==1)throw Error('지원하지 않는 저장 형식');
+      if(!['lobby','countdown','grace','running','paused','ended'].includes(stored.phase) ||
+        (stored.roster!==undefined&&!Array.isArray(stored.roster)) ||
+        (stored.wins!==undefined&&(!stored.wins||typeof stored.wins!=='object'||Array.isArray(stored.wins))))throw Error('저장된 경기 상태가 올바르지 않습니다.');
+      s={...newState(),...stored,config:normalizeConfig(stored.config,true)};}
+    s.recentResults=cleanRecentResults(s);
     if(s.worldMode==='portable'&&!s.lobbyBuilt&&s.lobby&&['lobby','ended'].includes(s.phase)){
       // Older v1.7 preview worlds saved a coordinate-only lobby. Create the original structure on next entry.
       s.lobby=null;
     }
     if(running()){s.previous=s.phase;s.phase='paused';save();}
     world.gameRules.keepInventory=Boolean(s.config.keepInventory);loaded=true;console.warn(`[Manhunt ${VERSION}] LOADED phase=${s.phase}`);for(const p of players())initializePlayer(p);queueOutcome();
-  }catch(e){report('load',e);world.sendMessage(PREFIX+'저장 상태를 읽지 못했습니다. 원본 월드에서 다시 시작해 주세요.');}
+  }catch(e){loaded=false;report('load',e);world.sendMessage(PREFIX+'저장 상태를 읽지 못했습니다. 원본 월드에서 다시 시작해 주세요.');}
 });
 world.afterEvents.playerSpawn.subscribe(({player,initialSpawn})=>system.runTimeout(()=>{
+  if(!loaded||!player.isValid)return;
   deadPlayers.delete(player.name);expansion.joined(player);trackerDisplay.scan(player);summon.joined(player);runnerSpecial.joined();
-  if(!loaded)return;
   if(initialSpawn){initializePlayer(player);if(player.name===s.runner&&s.runnerRespawning)completeRunnerRespawn(player);return;}
   heal(player);stripMenus(player);
   if(running()||s.phase==='paused'){
@@ -517,8 +747,8 @@ world.afterEvents.playerSpawn.subscribe(({player,initialSpawn})=>system.runTimeo
     else if(member(player)){applyPhase(player);completeRunnerRespawn(player);}
   }else lobbyPlayer(player,false);
 },1));
-world.afterEvents.playerLeave.subscribe(e=>{trackerCraft.clearSessions();runnerSpecial.reset();trackerDisplay.reset();sneaking.delete(e.playerId);openForms.delete(e.playerId);if(enabled('autoPause')&&s.roster.includes(e.playerName)&&running())pause(`${e.playerName}님 접속 종료`);});
-world.afterEvents.playerDimensionChange.subscribe(e=>{trackerCraft.clearSessions();trackerDisplay.scan(e.player);
+world.afterEvents.playerLeave.subscribe(e=>{if(!loaded)return;readyNames.delete(e.playerName);compactHUD.delete(e.playerId);trackerCraft.clearSessions();runnerSpecial.reset();trackerDisplay.reset();sneaking.delete(e.playerId);openForms.delete(e.playerId);if(mustWaitFor(e.playerName)&&s.roster.includes(e.playerName)&&running())pause(`${e.playerName}님 접속 종료`);});
+world.afterEvents.playerDimensionChange.subscribe(e=>{if(!loaded)return;trackerCraft.clearSessions();trackerDisplay.scan(e.player);
   attempt('dimension rewards',()=>expansion.dimensionChanged(e));
   if(running()&&e.player.name===s.runner){if(enabled('tracker')&&enabled('lastKnown'))s.routes[e.fromDimension.id]={x:e.fromLocation.x,y:e.fromLocation.y,z:e.fromLocation.z};save();if(enabled('dimensionNotice'))say(`러너가 §e${dimName(e.toDimension.id)}§r에 진입했습니다!`);}
 });
@@ -532,10 +762,10 @@ world.beforeEvents.playerInteractWithBlock.subscribe(e=>{if(s.phase==='paused'||
 world.afterEvents.entityDie.subscribe(e=>{
   if(!loaded)return;const dead=e.deadEntity;
   const dragon=dead.typeId==='minecraft:ender_dragon'&&dead.dimension.id==='minecraft:the_end';
-  if(dragon){s.dragonDefeated=true;save();}
+  if(dragon){s.dragonDefeated=true;if(!running()&&s.phase!=='paused')save();}
   if(!running()&&s.phase!=='paused')return;
   if(dead instanceof Player){
-    const name=dead.name;if(!s.roster.includes(name)||deadPlayers.has(name))return;trackerCraft.clearSessions();expansion.clearCamera(dead);deadPlayers.add(name);s.deaths[name]=(s.deaths[name]||0)+1;
+    const name=dead.name;if(!s.roster.includes(name)||deadPlayers.has(name))return;trackerCraft.clearSessions();expansion.clearCamera(dead);deadPlayers.add(name);increment(s.deaths,name);
     if(name===s.runner){
       if(hunterKilledRunner(s,e.damageSource,knownPlayerNames)||wildRespawnsRemaining(s)<=0){queueOutcome(true,false);}
       else {s.runnerRespawns++;s.runnerRespawning=true;say(`§e러너 야생 사망 · ${s.runnerRespawns}/${wildRespawnBudget(s)}회 부활 사용. 경기는 계속됩니다.`);}
@@ -543,7 +773,7 @@ world.afterEvents.entityDie.subscribe(e=>{
   }else if(dragon){queueOutcome(false,true);}
 });
 system.runInterval(()=>{
-  if(!loaded||building)return;attempt('expansion tick',()=>expansion.tick());for(const p of players())attempt('hud',()=>updateHUD(p));
+  if(!loaded||building)return;attempt('expansion tick',()=>expansion.tick());const online=players();for(const p of online)attempt('hud',()=>updateHUD(p,online));
 },5);
 // Deadlines are relative to actual release/resume, never the global loop phase.
 // Most ticks only perform the phase/deadline check; game work runs once per second.
@@ -552,7 +782,7 @@ system.runInterval(()=>{if(loaded&&!building)attempt('runner proximity',()=>runn
 system.runInterval(()=>{
   if(!loaded||!s.lobby||building)return;
   try{
-    if(running()&&enabled('autoPause')){const missing=s.roster.filter(n=>!find(n));if(missing.length){pause('참가자 재접속 대기');return;}}
+    if(running()&&autoPauseNeeded()){pause('참가자 재접속 대기');return;}
     for(const p of players()){
       if(deadPlayers.has(p.name))continue;
       if(['lobby','ended'].includes(s.phase))normalizeMenu(p);else stripMenus(p);
@@ -569,7 +799,7 @@ async function fortressSetup(p){
  const current=s.fortressWaypoint;
  const autoCount=Array.isArray(s.autoFortresses)?s.autoFortresses.length:0;
  const menu=new ActionFormData().title('다른 맵 · 네더 요새 좌표')
-  .body(`수동 등록: ${current?`X ${current.x}, Z ${current.z}`:'없음'}\\n자동 발견: ${autoCount}곳 (탐험한 네더 구역에서만 감지)\\n실제 요새를 찾지 못하면 네더에서 /locate structure fortress를 사용해 X/Z를 확인하고 등록하세요.`)
+  .body(`수동 등록: ${current?`X ${current.x}, Z ${current.z}`:'없음'}\n자동 발견: ${autoCount}곳 (탐험한 네더 구역에서만 감지)\n실제 요새를 찾지 못하면 네더에서 /locate structure fortress를 사용해 X/Z를 확인하고 등록하세요.`)
   .button('X/Z 좌표 직접 입력').button('현재 네더 위치로 등록').button('등록 좌표 삭제').button('취소');
  const r=await form(p,menu);if(!r||r.canceled||!isHost(p))return;
  if(r.selection===0){
@@ -593,13 +823,13 @@ async function fortressSetup(p){
  tell(p,s.fortressWaypoint?`네더 요새 좌표 저장: X ${s.fortressWaypoint.x}, Z ${s.fortressWaypoint.z}. 실제 구조물 위치를 등록했는지 확인하세요.`:'등록된 요새 좌표를 제거했습니다. 잘못된 위치는 안내하지 않습니다.');
 }
 
-async function expansionHelp(p){await form(p,new ActionFormData().title('추가 규칙 · v1.7.5 (설정 변경 가능)').body('구역: 원본 맵은 오버월드·엔드 X/Z -5000~4999, 네더 -625~624. 다른 시드는 출발 위치를 중심으로 오버월드/네더 경계를 이동하며 엔드는 원점을 유지합니다. 경계를 넘으면 안쪽 이전 위치로 돌아갑니다.\n\n러너 출발 후 40분간 요새 미도착 또는 헌터의 네더 선진입 시 러너에게 요새를 안내합니다. 다른 시드의 월드는 관리 메뉴에서 호스트가 실제 요새 X/Z를 등록해야 좌표를 표시합니다. 일시정지 시간 제외.\n\n수신기 작업대 조합 (왼쪽 위부터):\n석탄 / 구리 주괴 / 철 주괴\n금 주괴 / 바다의 심장 / 청금석\n에메랄드 / 다이아몬드 / 네더라이트 파편\n\n러너만 수신기를 우클릭 사용: 녹색 광선 8초, 같은 차원 헌터의 카메라를 러너 방향으로 3초 전환. 재사용 30초. 멀리 있거나 벽 뒤에서는 러너·광선이 안 보일 수 있습니다. 다른 차원 헌터에게는 차원 알림만 보냅니다.\n\n러너 엔드 첫 입장: 엔더의 눈 32개, 경기당 1회.').button('확인'));}
+async function expansionHelp(p){await form(p,new ActionFormData().title('추가 규칙 · v1.8.0 Stable (설정 변경 가능)').body('구역: 원본 맵은 오버월드·엔드 X/Z -5000~4999, 네더 -625~624. 다른 시드는 출발 위치를 중심으로 오버월드/네더 경계를 이동하며 엔드는 원점을 유지합니다. 경계를 넘으면 안쪽 이전 위치로 돌아갑니다.\n\n러너 출발 후 40분간 요새 미도착 또는 헌터의 네더 선진입 시 러너에게 요새를 안내합니다. 다른 시드에서는 탐험 중 발견한 요새 추정 위치를 사용합니다. 호스트가 수동으로 등록한 좌표가 우선합니다. 일시정지 시간 제외.\n\n수신기 작업대 조합 (왼쪽 위부터):\n석탄 / 구리 주괴 / 철 주괴\n금 주괴 / 바다의 심장 / 청금석\n에메랄드 / 다이아몬드 / 네더라이트 파편\n\n러너만 수신기를 우클릭 사용: 녹색 광선 8초, 같은 차원 헌터의 카메라를 러너 방향으로 3초 전환. 재사용 30초. 멀리 있거나 벽 뒤에서는 러너·광선이 안 보일 수 있습니다. 다른 차원 헌터에게는 차원 알림만 보냅니다.\n\n러너 엔드 첫 입장: 엔더의 눈 32개, 경기당 1회.').button('확인'));}
 
 function completeRunnerRespawn(p){if(p.name!==s.runner||!s.runnerRespawning||(!running()&&s.phase!=='paused'))return;
   s.runnerRespawning=false;heal(p);applyPhase(p);tell(p,`체력을 모두 회복했습니다. 야생 부활 ${wildRespawnsRemaining(s)}회 남음.`);
-  if(s.pendingRunnerVictory)finish('runner');else save();
+  if(s.pendingRunnerVictory)finish('runner','dragon');else save();
 }
-async function runnerHelp(p){await form(p,new ActionFormData().title('러너 규칙 · v1.7.5 (설정 변경 가능)').body('기본 최대 체력: 하트 20개(두 줄), 포만감 I.\n\n도주 유예 중에는 포만감 V·재생 I·느린 낙하 I. 유예 종료 시 임시 효과가 사라지고 포만감 I만 유지됩니다.\n\n새 월드 기본: 야생 사망 2회 부활, 참가 헌터에게 처치되면 즉시 패배. 러너 부활 토템(주변 네더라이트 주괴 8개 + 중앙 불사의 토템) 사용 시 1회 추가, 경기 누적 최대 3회. 재접속 후에도 횟수 유지, 부활 체력 회복. 기존 월드는 부활 설정을 보존합니다.\n\n같은 차원의 가장 가까운 헌터를 3차원 거리 90·60·40·10블록의 네 단계로 감지합니다. 단계 진입 시 러너에게만 알리고, 구간별 쿨다운으로 반복 알림을 제한합니다. 거리와 소리는 설정에서 조절합니다.\n\n경기 전 게임 설정에서 인벤세이브를 선택할 수 있습니다. 새 경기/로비 초기화의 소지품 초기화는 그대로 적용됩니다.').button('확인'));}
+async function runnerHelp(p){await form(p,new ActionFormData().title('러너 규칙 · v1.8.0 Stable (설정 변경 가능)').body('기본 최대 체력: 하트 20개(두 줄), 포만감 I.\n\n도주 유예 중에는 포만감 V·재생 I·느린 낙하 I. 유예 종료 시 임시 효과가 사라지고 포만감 I만 유지됩니다.\n\n새 월드 기본: 야생 사망 2회 부활, 참가 헌터에게 처치되면 즉시 패배. 러너 부활 토템(주변 네더라이트 주괴 8개 + 중앙 불사의 토템) 사용 시 1회 추가, 경기 누적 최대 3회. 재접속 후에도 횟수 유지, 부활 체력 회복. 기존 월드는 부활 설정을 보존합니다.\n\n같은 차원의 가장 가까운 헌터를 3차원 거리 90·60·40·10블록의 네 단계로 감지합니다. 단계 진입 시 러너에게만 알리고, 구간별 쿨다운으로 반복 알림을 제한합니다. 거리와 소리는 설정에서 조절합니다.\n\n경기 전 게임 설정에서 인벤세이브를 선택할 수 있습니다. 새 경기/로비 초기화의 소지품 초기화는 그대로 적용됩니다.').button('확인'));}
 
 world.afterEvents.entitySpawn.subscribe(e=>{trackerCraft.spawned(e.entity);attempt('fortress discovery',()=>expansion.entitySpawned(e));});
 world.afterEvents.entityItemDrop.subscribe(e=>attempt('tracker crafting',()=>trackerCraft.drop(e)));
@@ -648,6 +878,7 @@ async function extraSettings(p,key){
  if(!Array.isArray(r.formValues)||r.formValues.length!==group.fields.length){tell(p,'설정 응답이 올바르지 않아 변경하지 않았습니다.');return;}
  const next=normalizeConfig(s.config);
  try{group.fields.forEach(([kind,name,_label,a,b,step],i)=>{const value=r.formValues[i];
+  if((kind==='feature'||kind==='bool')&&typeof value!=='boolean')throw Error('선택 형식 오류');
   if(kind==='choice'){if(!Number.isInteger(value)||!a[value])throw Error('선택 값 오류');next[name]=a[value];}
   else if(kind==='feature')next.features[name]=Boolean(value);
   else if(kind==='bool')next[name]=Boolean(value);
@@ -659,14 +890,16 @@ async function extraSettings(p,key){
  if(next.trackerAutoMinutes<next.trackerRevealMinutes)throw Error('자동 지급 시간은 제작법 공개 이후여야 합니다.');
  }catch(e){tell(p,String(e));return;}
  if(key==='tracker'&&next.trackerMode!=='random')next.features.craftCompass=next.trackerMode==='compass';
+ if(JSON.stringify(next)!==JSON.stringify(s.config))clearReady();
  s.config=next;save();tell(p,'상세 설정을 저장했습니다. 다음 경기부터 적용됩니다.');
 }
 
-function craftHUD(){
+function craftHUD(compact=false){
  const d=s.trackerCraft;if(!d)return '§c헌터 §7| 제작 준비 중';
  if(d.pending)return '§e제작 거래 확인 필요 · 관리자 메뉴';
- if(s.seconds<s.config.trackerRevealMinutes*60)return `§c헌터 §7| 제작법 공개까지 ${trackerWait()} · /mh:trackerrecipe`;
- const next=d.recipe[d.step];return `§c헌터 §7| 팀 제작 ${d.step}/9${next?` · ${next.name} ${d.amount}/${next.amount}`:''} §7| ${s.config.trackerAutoGive?`자동 지급 ${clock(Math.max(0,s.config.trackerAutoMinutes*60-s.seconds))}`:'자동 지급 OFF'} · /mh:trackerrecipe`;
+ if(compact&&s.seconds<recipeTimes(s.config).reveal)return '§c제작법 · '+trackerWait();
+ if(s.seconds<recipeTimes(s.config).reveal)return `§c헌터 §7| 제작법 공개까지 ${trackerWait()} · /mh:trackerrecipe`;
+ const next=d.recipe[d.step];if(compact&&next)return `§e${d.step}/9 · ${next.name} ${next.amount-d.amount}개 남음`;return `§c헌터 §7| 팀 제작 ${d.step}/9${next?` · ${next.name} ${d.amount}/${next.amount}`:''} §7| ${s.config.trackerAutoGive?`자동 지급 ${clock(Math.max(0,recipeTimes(s.config).auto-s.seconds))}`:'자동 지급 OFF'} · /mh:trackerrecipe`;
 }
 async function recoverCraft(p){
  if(!isHost(p)||!s.trackerCraft?.pending)return;const pending=JSON.stringify(s.trackerCraft.pending),op=s.trackerCraft.pending;

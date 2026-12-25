@@ -190,3 +190,65 @@ test('v1.6 insufficient safe room for six teammates cancels the entire summon wi
  assert(h.people.every(p=>p.moves.length===0));assert.equal(a.items[0].typeId,SUMMON_ITEM);assert.equal(h.s.summon.uses,0);assert.equal(h.s.summon.readyAt,0);
  assert.equal(h.s.summon.transaction,null);assert.equal(h.errors.length,0);
 });
+
+function portableSummon(dimension='minecraft:overworld',count=4){
+ const h=setup(count);
+ h.s.worldMode='portable';h.s.start={x:40000.5,y:65,z:-24000.5};
+ const center=dimension==='minecraft:nether'?{x:5000,z:-3001}:dimension==='minecraft:the_end'?{x:0,z:0}:{x:40000,z:-24001};
+ for(const p of h.people){
+  p.dimension=h.dims[dimension];p.location.x+=center.x;p.location.z+=center.z;
+ }
+ return {...h,center};
+}
+test('v1.8: a full team can summon at shifted Overworld and Nether locations and the unshifted End',()=>{
+ for(const id of ['minecraft:overworld','minecraft:nether','minecraft:the_end']){
+  const h=portableSummon(id,8),[runner,caller,...targets]=h.people;
+  assert(h.x.use(caller),id);assert.equal(caller.items[0],undefined);assert.equal(h.s.summon.uses,1);
+  assert.equal(h.s.summon.transaction,null);assert.equal(h.errors.length,0);
+  for(const p of targets){
+   assert.equal(p.moves.length,1);assert.equal(p.dimension.id,id);
+   assert(safeSummonSpot(p.dimension,p.location,[],h.center));
+   assert(outsideRunner(p.location,id,runner,350));
+  }
+ }
+});
+test('v1.8: the entire 3x3 landing pad must fit within shifted borders on all sides',()=>{
+ for(const id of ['minecraft:overworld','minecraft:nether']){
+  const h=portableSummon(id),d=h.dims[id],half=id==='minecraft:nether'?625:5000;
+  for(const axis of ['x','z'])for(const edge of [-half,half-1]){
+   const point={...h.center,y:64,[axis]:h.center[axis]+edge+.5};
+   assert(!safeSummonSpot(d,point,[],h.center));
+   point[axis]-=Math.sign(edge);assert(safeSummonSpot(d,point,[],h.center));
+  }
+  assert(!safeSummonSpot(d,{x:420,y:64,z:0},[],h.center));
+ }
+});
+test('v1.8: old origin and a caller just outside the portable border cannot summon',()=>{
+ for(const x of [420,45000]){
+  const h=portableSummon(),a=h.people[1];
+  a.location.x=x;if(x===420)a.location.z=0;
+  assert(!h.x.use(a));assert(a.items[0]);assert.equal(h.s.summon.uses,0);
+  assert(h.people.every(p=>p.moves.length===0));assert.equal(h.s.summon.transaction,null);
+ }
+});
+test('v1.8: recovery checks each participant against their current dimension and portable border',()=>{
+ const h=portableSummon(),a=h.people[1],c=h.people[3],tx=pending(h);
+ c.dimension=h.dims['minecraft:nether'];c.location={x:0,y:64,z:0};
+ assert(!h.x.resolveAtCurrent(a,tx.token));assert(h.x.hasPending());
+ c.location={x:5250,y:64,z:-3000};
+ assert(h.x.resolveAtCurrent(a,tx.token));assert(!h.x.hasPending());
+ assert(a.items[0]);assert.equal(h.s.summon.uses,0);assert(h.people.every(p=>p.moves.length===0));
+});
+test('v1.8: stale rollback outside the active portable border stays pending, a valid origin can recover',()=>{
+ const h=portableSummon(),b=h.people[2],tx=pending(h);
+ assert(!h.x.recover(true));assert(h.x.hasPending());assert.equal(b.moves.length,0);
+ const origin={x:h.center.x+1000,y:64,z:h.center.z};tx.origins[0].location=origin;
+ assert(h.x.recover(true));assert.deepEqual(b.location,origin);assert.equal(b.moves.length,1);
+ assert(!h.x.hasPending());assert(h.people[1].items[0]);
+});
+test('v1.8: a border change just before teleport cancels the plan without charging',()=>{
+ const h=setup(),a=h.people[1];h.s.worldMode='portable';h.s.start={x:0,z:0};
+ h.setSaveHook(()=>{h.s.start={x:40000,z:-24001};});
+ assert(!h.x.use(a));assert.equal(h.s.summon.uses,0);assert.equal(h.s.summon.readyAt,0);
+ assert(h.people.every(p=>p.moves.length===0));assert(a.items[0]);assert(!h.x.hasPending());
+});

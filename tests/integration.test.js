@@ -8,6 +8,9 @@ import {createRunnerSpecial} from '../BP/scripts/runner-special.js';
 import {createSummon} from '../BP/scripts/summon.js';
 import {createTrackerCrafting} from '../BP/scripts/tracker-crafting.js';
 import {createTrackerDisplay,TRACKER_NAME} from '../BP/scripts/tracker-display.js';
+import * as match from '../BP/scripts/match.js';
+import * as results from '../BP/scripts/results.js';
+import {recipeTimes} from '../BP/scripts/tracker-crafting.js';
 import * as core from '../BP/scripts/core.js';
 import {findSafeGroundStart,safeGroundAt,safeFloorId} from '../BP/scripts/start-ground.js';
 import {naturalFortressSpawn,fortressBrickEvidence,rememberAutoFortress,nearestAutoFortress} from '../BP/scripts/fortress-detect.js';
@@ -47,9 +50,9 @@ function harness(saved,fresh=false,count=3){
  const world={getAllPlayers:()=>people,getDimension:n=>dims.get(n.startsWith('minecraft:')?n:'minecraft:'+n),getDynamicProperty:()=>data,setDynamicProperty:(_,v)=>data=v,gameRules:{},setDefaultSpawnLocation(){},setTimeOfDay(){},sendMessage:m=>messages.push(m),afterEvents:events,beforeEvents:events};
  const system={get currentTick(){return tick;},beforeEvents:events,run:fn=>tasks.push(fn),runTimeout:fn=>tasks.push(fn),runInterval:(fn,ticks)=>intervals.push({fn,ticks}),clearRun(){},runJob:gen=>{for(const _ of gen){}}};
  class Form{constructor(){this.buttons=[];}title(text){this.titleText=text;return this;}body(text){this.bodyText=text;return this;}button(text){this.buttons.push(text);return this;}button1(text){this.buttons[0]=text;return this;}button2(text){this.buttons[1]=text;return this;}slider(){return this;}toggle(){return this;}dropdown(){return this;}textField(){return this;}show(player){shownForms.push({player:player.name,title:this.titleText,body:this.bodyText,buttons:[...this.buttons]});const response=formResponses.shift()??{canceled:true};return Promise.resolve(typeof response==='function'?response():response);}}
- const context={...core,findSafeGroundStart,safeGroundAt,safeFloorId,naturalFortressSpawn,fortressBrickEvidence,rememberAutoFortress,nearestAutoFortress,modeForSeed,parseFortressWaypoint,legacyLobbyAreaClear,lobbySites,createExpansion,createRunnerRules,responsiblePlayer,MAX_WILD_RESPAWNS,wildRespawnBudget,wildRespawnsRemaining,hunterKilledRunner,damageByHunter,createRunnerSpecial,createSummon,createTrackerCrafting,createTrackerDisplay,TRACKER_NAME,world,system,Player,ItemStack,ItemLockMode:{inventory:'inventory'},GameMode:{Adventure:'adventure',Survival:'survival',Spectator:'spectator'},InputPermissionCategory:{Movement:'move'},CommandPermissionLevel:{Any:0,Host:3},CustomCommandStatus:{Success:0,Failure:1},EquipmentSlot:{Head:'head',Chest:'chest',Legs:'legs',Feet:'feet',Offhand:'offhand'},console,ActionFormData:Form,ModalFormData:Form,MessageFormData:Form};
+ const context={...core,...match,...results,recipeTimes,findSafeGroundStart,safeGroundAt,safeFloorId,naturalFortressSpawn,fortressBrickEvidence,rememberAutoFortress,nearestAutoFortress,modeForSeed,parseFortressWaypoint,legacyLobbyAreaClear,lobbySites,createExpansion,createRunnerRules,responsiblePlayer,MAX_WILD_RESPAWNS,wildRespawnBudget,wildRespawnsRemaining,hunterKilledRunner,damageByHunter,createRunnerSpecial,createSummon,createTrackerCrafting,createTrackerDisplay,TRACKER_NAME,world,system,Player,ItemStack,ItemLockMode:{inventory:'inventory'},GameMode:{Adventure:'adventure',Survival:'survival',Spectator:'spectator'},InputPermissionCategory:{Movement:'move'},CommandPermissionLevel:{Any:0,Host:3},CustomCommandStatus:{Success:0,Failure:1},EquipmentSlot:{Head:'head',Chest:'chest',Legs:'legs',Feet:'feet',Offhand:'offhand'},console,ActionFormData:Form,ModalFormData:Form,MessageFormData:Form};
  const text=fs.readFileSync(new URL('../BP/scripts/main.js',import.meta.url),'utf8').replace(/import[\s\S]*?from ['"][^'"]+['"];\r?\n/g,'');
- vm.runInNewContext(text+'\nglobalThis.testApi={startRound,pause,resume,reset,initializePlayer,settings,settingsSection,extraSettings,diagnostics,showMenu,recoverSummon,runnerRules,runnerSpecial,trackerCraft,trackerDisplay,summon,getState:()=>s,getErrors:()=>lastErrors,fortressSetup};',context);
+ vm.runInNewContext(text+'\nglobalThis.testApi={startRound,pause,resume,reset,initializePlayer,matchSetup,showBriefing,resultsMenu,confirmStart,selectRunner,recoverCraft,settings,settingsSection,extraSettings,diagnostics,showMenu,recoverSummon,runnerRules,runnerSpecial,trackerCraft,trackerDisplay,summon,getState:()=>s,getErrors:()=>lastErrors,fortressSetup};',context);
  const components=new Map();event('startup').emit({itemComponentRegistry:{registerCustomComponent:(id,handler)=>components.set(id,handler)},customCommandRegistry:{registerCommand:(d,f)=>commands.set(d.name,{d,f})}});event('worldLoad').emit({});
  const flush=()=>{while(tasks.length)tasks.shift()();};
  const fineTimers=()=>intervals.filter(x=>x.ticks===1).forEach(x=>x.fn());
@@ -59,7 +62,7 @@ function harness(saved,fresh=false,count=3){
  // Fine-grained clock for registration/start-phase regressions. The older helpers
  // intentionally retain their selective callbacks for existing scenario fixtures.
  const advanceTicks=count=>{for(let n=0;n<count;n++){tick++;for(const interval of intervals)if(tick%interval.ticks===0)interval.fn();flush();}};
- return {api:context.testApi,people,Player,ItemStack,world,signals,dims,placedBlocks,event,flush,second,hudTick,displayTick,advanceTicks,commands,components,messages,formResponses,shownForms,dropped,get saved(){return JSON.parse(data);}};
+ return {api:context.testApi,people,Player,ItemStack,world,signals,dims,placedBlocks,event,flush,tickSecondWithoutFlush:()=>{tick+=20;fineTimers();},second,hudTick,displayTick,advanceTicks,commands,components,messages,formResponses,shownForms,dropped,get saved(){return JSON.parse(data);}};
 }
 
 test('countdown waits 100 active ticks for every second-loop start phase and preserves pause/reload remainder',()=>{
@@ -391,7 +394,8 @@ test('v1.4 five setting sections persist values without deleting unrelated setti
  await setGroup(h,1,[false,false,0,false,false,false,false]);
  assert.equal(h.saved.config.features.tracker,false);assert.equal(h.saved.config.features.teammateHud,false);
  await setGroup(h,2,[false,false,false,false,false]);
- await setGroup(h,3,[false,false,false]);
+ await setGroup(h,3,[false,false,false,false]);
+ for(const option of ['borders','fortressHint','fortressAuto','endReward'])assert.equal(h.saved.config.features[option],false);
  await setGroup(h,4,[false,false,false]);
  assert.equal(h.saved.config.features.runnerHealth,false);
  assert.equal(h.saved.config.features.receiver,false);
@@ -867,4 +871,215 @@ test('v1.7.5 regression: preexisting saved bad Y100 is repaired while preserving
  h.api.startRound(r);
  assert.equal(h.saved.start.y,65);assert.equal(JSON.stringify(h.saved.lobby),lobby);
  assert.equal(h.saved.wins.Hunter1,4);assert.equal(h.saved.config.trackerRevealMinutes,20);
+});
+
+// v1.8.0 exercises the registered menu + commands and round lifecycle, not just helpers.
+function timedRoom(mode='survival',count=3,grace=0){
+ const h=harness(undefined,true,count);
+ Object.assign(h.api.getState().config,{matchMode:mode,matchMinutes:5,grace});
+ return h;
+}
+function timedGame(mode='survival',count=3,grace=0){
+ const h=timedRoom(mode,count,grace);
+ h.api.startRound(h.people[0],count===1);h.advanceTicks(100);
+ return h;
+}
+function killDragon(h){h.event('entityDie').emit({deadEntity:{typeId:'minecraft:ender_dragon',dimension:h.dims.get('minecraft:the_end')}});}
+function finalDeath(h){h.event('entityDie').emit({deadEntity:h.people[0],damageSource:{damagingEntity:h.people[1]}});}
+function markReady(h){for(const p of h.people)command(h,'mh:ready',p);}
+test('v1.8 menu setup is host only, reads effective rules, and survives a new session',async()=>{
+ const h=harness(undefined,true),[r,a]=h.people;
+ await h.api.matchSetup(a);assert.equal(h.shownForms.length,0);
+ h.formResponses.push({selection:1,canceled:false},{formValues:[1,15,true,true],canceled:false});await h.api.showMenu(r);
+ assert.match(h.shownForms[0].body,/v1.8.0 Stable/);
+ assert.equal(h.saved.config.matchMode,'survival');assert.equal(h.saved.config.requireReady,true);
+ const copy=harness(h.saved,true);await copy.api.showBriefing(copy.people[1]);
+ const b=copy.shownForms[0].body;
+ assert.match(b,/생존 15분/);assert.match(b,/05:00/);assert.match(b,/10:00/);assert.match(b,/전원 필수/);
+ assert.match(b,/소지품/);assert.doesNotMatch(b,/좌표|X |Y |Z /);
+});
+test('v1.8 host cannot approve malformed input or apply settings during a game',async()=>{
+ const h=harness(undefined,true),[r]=h.people,old=JSON.stringify(h.saved.config);
+ h.formResponses.push({formValues:[1,4,false,true]});await h.api.matchSetup(r);
+ await setGroup(h,0,[13,8,true,true,true,true,true]);
+ await setGroup(h,0,[30,8,'false',true,true,true,true]);
+ h.formResponses.push({formValues:[1,400,180,3,1,false]});await h.api.extraSettings(r,'summon');
+ assert.equal(JSON.stringify(h.saved.config),old);h.api.startRound(r);
+ const n=h.shownForms.length;await h.api.matchSetup(r);assert.equal(h.shownForms.length,n);
+});
+test('v1.8 required readiness gate protects inventory and respects independent cancel, reconnect and reload',()=>{
+ const h=timedRoom(),[r,a]=h.people,s=h.api.getState();
+ s.config.requireReady=true;a.slots[8]=new h.ItemStack('minecraft:diamond',5);
+ markReady(h);command(h,'mh:ready',a);h.api.startRound(r);
+ assert.equal(s.phase,'lobby');assert.equal(a.slots[8].amount,5);assert.match(r.messages.at(-1),/Hunter1/);
+ command(h,'mh:ready',a);h.event('playerLeave').emit({playerName:a.name,playerId:a.id});
+ h.api.startRound(r);assert.equal(s.round,0);
+ command(h,'mh:ready',a);h.second();const copy=harness(h.saved,true);
+ copy.api.startRound(copy.people[0]);assert.equal(copy.saved.round,0);
+ h.api.startRound(r);assert.equal(h.saved.phase,'countdown');assert.equal(a.slots[8],undefined);
+});
+test('v1.8 open briefing cannot re-ready a player after a rule revision',async()=>{
+ const h=timedRoom(),[r,a]=h.people;
+ let release;h.formResponses.push(()=>new Promise(resolve=>release=resolve));
+ const showing=h.api.showBriefing(a);h.formResponses.push({formValues:[2,10,true,true]});
+ await h.api.matchSetup(r);release({selection:0});await showing;
+ assert.match(a.messages.at(-1),/바뀌었습니다/);
+ await h.api.showBriefing(r);assert.match(h.shownForms.at(-1).body,/준비 0\/3/);
+});
+test('v1.8 ready resets on runner/settings changes, never applies to solo practice',async()=>{
+ const h=timedRoom(),r=h.people[0];h.api.getState().config.requireReady=true;markReady(h);
+ h.formResponses.push({selection:2});await h.api.selectRunner(r);h.api.startRound(r);assert.equal(h.saved.round,0);
+ markReady(h);await setGroup(h,0,[30,0,false,false,true,true,true]);h.api.startRound(r);assert.equal(h.saved.round,0);
+ const solo=timedRoom('survival',1);solo.api.getState().config.requireReady=true;solo.api.startRound(solo.people[0],true);
+ assert.equal(solo.saved.phase,'countdown');solo.advanceTicks(100);solo.api.getState().seconds=299;solo.second();
+ assert.equal(solo.saved.resultCause,'timeout');assert.deepEqual(solo.saved.wins,{});assert.deepEqual(solo.saved.recentResults,[]);
+});
+test('v1.8 a late joiner invalidates start confirmation even if readiness is optional',async()=>{
+ const h=timedRoom(),r=h.people[0],late=new h.Player('Extra');late.slots[2]=new h.ItemStack('minecraft:gold_ingot',5);
+ h.formResponses.push(()=>{h.people.push(late);return {selection:1};});await h.api.confirmStart(r);
+ assert.equal(h.api.getState().phase,'lobby');assert.equal(late.slots[2].amount,5);assert.match(r.messages.at(-1),/참가자/);
+});
+test('v1.8 survival uses 6000 active ticks including grace, never sets dragon flag, permits rematch',async()=>{
+ const h=timedGame('survival',2,60),[r,a]=h.people;
+ h.advanceTicks(5999);assert.equal(h.saved.phase,'running');assert.equal(h.saved.seconds,299);
+ for(const p of [r,a])assert.match(p.hud,/남은 00:01/);
+ h.advanceTicks(1);assert.equal(h.saved.phase,'ended');assert.equal(h.saved.result,'러너 승리');
+ assert.equal(h.saved.dragonDefeated,false);assert.equal(h.saved.recentResults[0].cause,'timeout');assert.deepEqual(h.saved.wins,{Runner:1});
+ await h.api.resultsMenu(a);assert.match(h.shownForms.at(-1).body,/생존 5분/);assert.match(h.shownForms.at(-1).body,/0승 1패/);
+ h.api.reset(r);h.api.startRound(r);assert.equal(h.saved.round,2);assert.equal(h.saved.recentResults.length,1);
+});
+test('v1.8 speedrun 8 player deadline pauses and reloads, credits exactly the seven hunters once',()=>{
+ let h=timedGame('speedrun',8);h.api.getState().seconds=298;h.second();h.api.pause('pause');
+ h.advanceTicks(40);assert.equal(h.saved.seconds,299);h=harness(h.saved,true,8);h.api.resume(h.people[0]);h.advanceTicks(19);
+ assert.equal(h.saved.phase,'running');h.advanceTicks(1);h.advanceTicks(20);assert.equal(h.saved.phase,'ended');
+ assert.equal(h.saved.recentResults.length,1);assert.equal(h.saved.recentResults[0].mode,'speedrun');
+ assert.equal(h.saved.wins.Runner,undefined);for(const q of h.people.slice(1))assert.equal(h.saved.wins[q.name],1);
+});
+test('v1.8 final death beats dragon and deadline, dragon beats timeout, queued result survives reload',()=>{
+ for(const death of [false,true])for(const order of ['first','last']){
+  const h=timedGame('speedrun');h.api.getState().seconds=299;
+  if(order==='first')h.tickSecondWithoutFlush();
+  killDragon(h);if(death)finalDeath(h);
+  if(order==='last')h.tickSecondWithoutFlush();
+  const reload=harness(h.saved,true);reload.flush();h.flush();
+  for(const run of [h,reload]){
+   assert.equal(run.saved.result,death?'헌터 승리':'러너 승리');assert.equal(run.saved.dragonDefeated,true);
+   assert.equal(run.saved.recentResults[0].cause,death?'death':'dragon');assert.equal(run.saved.recentResults.length,1);
+  }
+ }
+});
+test('v1.8 survival deadline cannot override a final death and a reset cancels stale results',()=>{
+ const h=timedGame();h.api.getState().seconds=299;h.tickSecondWithoutFlush();finalDeath(h);h.flush();
+ assert.equal(h.saved.resultCause,'death');assert.equal(h.saved.result,'헌터 승리');
+ const b=timedGame();b.api.getState().seconds=299;b.tickSecondWithoutFlush();b.api.reset(b.people[0]);b.flush();
+ assert.equal(b.saved.phase,'lobby');assert.deepEqual(b.saved.wins,{});assert.deepEqual(b.saved.recentResults,[]);
+});
+test('v1.8 dragon killed during permitted respawn at deadline waits for runner without clock drift',()=>{
+ const h=timedGame('speedrun');h.api.getState().seconds=299;h.tickSecondWithoutFlush();
+ // die(h) drains the deferred queue. Emit both engine events before draining it.
+ h.people[0].health=0;h.event('entityDie').emit({deadEntity:h.people[0],damageSource:{cause:'fall'}});
+ killDragon(h);h.flush();
+ h.advanceTicks(80);assert.equal(h.saved.pendingRunnerVictory,true);assert.equal(h.saved.seconds,300);
+ respawn(h);assert.equal(h.saved.resultCause,'dragon');assert.equal(h.saved.result,'러너 승리');assert.equal(h.saved.recentResults.length,1);
+});
+test('v1.8 timed tracking honors both thresholds, one grant, original 20/40 unchanged',()=>{
+ const h=timedGame(),a=h.people[1];h.advanceTicks(1999);
+ assert.equal(h.saved.trackerCraft.announced[a.name],undefined);h.advanceTicks(1);
+ assert.equal(h.saved.trackerCraft.announced[a.name],true);h.advanceTicks(1999);assert.equal(trackerCount(a),0);
+ h.advanceTicks(1);h.advanceTicks(50);assert.equal(trackerCount(a),1);assert.equal(h.saved.trackerCraft.completion,'auto');
+ assert.equal(h.saved.config.trackerRevealMinutes,20);assert.equal(h.saved.config.trackerAutoMinutes,40);
+});
+test('v1.8 personal compact HUD hides team only for caller and keeps timed compass display',()=>{
+ const h=timedGame(),[r,a,b]=h.people;
+ command(h,'mh:hud',a);h.hudTick();assert.doesNotMatch(a.hud,/팀원|Hunter2/);assert.match(b.hud,/Hunter1/);
+ assert.doesNotMatch(r.hud,/Hunter/);assert.match(a.hud,/남은/);
+ h.api.getState().seconds=199;h.second();a.selectedSlotIndex=a.slots.findIndex(t=>t?.typeId.startsWith('mh:tracker_'));
+ h.hudTick();assert.match(a.hud,/남은/);assert.match(a.hud,/러너/);
+ command(h,'mh:hud',a);h.hudTick();assert.match(a.hud,/Hunter2/);
+});
+test('v1.8 interrupted crafting survives finish, reset and restart until host resolves it',async()=>{
+ const h=timedGame(),[r]=h.people,s=h.api.getState();
+ s.trackerCraft.pending={kind:'grant',player:'Hunter1',slot:2};
+ s.seconds=299;h.second();h.api.reset(r);h.api.startRound(r);
+ assert.equal(s.phase,'ended');assert.equal(s.trackerCraft.pending.player,'Hunter1');
+ h.formResponses.push({selection:1});await h.api.recoverCraft(r);assert.equal(h.saved.trackerCraft.pending,null);
+ h.api.reset(r);assert.equal(h.saved.phase,'lobby');
+});
+test('v1.8 spectators retain non-game possessions on host reset',()=>{
+ const h=timedGame(),late=new h.Player('Extra');h.people.push(late);h.api.initializePlayer(late);
+ late.slots[1]=new h.ItemStack('minecraft:diamond',64);late.slots[2]=new h.ItemStack('mh:tracker_1');
+ h.api.reset(h.people[0]);assert.equal(late.slots[1].amount,64);assert.equal(late.slots[2].typeId,'mh:tracker_1');
+ assert.equal(late.mode,'adventure');
+});
+test('v1.8 waiting players cannot miss release if auto-pause is disabled',()=>{
+ for(const when of [90,140]){
+  const h=timedRoom('classic',3,60),r=h.people[0];h.api.getState().config.features.autoPause=false;
+  h.api.startRound(r);h.advanceTicks(when);const a=h.people.pop();
+  h.event('playerLeave').emit({playerName:a.name,playerId:a.id});h.advanceTicks(1250);assert.equal(h.saved.phase,'paused');
+  h.people.push(a);h.api.initializePlayer(a);h.api.resume(r);h.advanceTicks(1300);assert.equal(a.location.y,65);assert.equal(a.mode,'survival');
+ }
+});
+test('v1.8 runner disconnect cannot win a timed round offline with auto-pause OFF',()=>{
+ const h=timedGame();h.api.getState().config.features.autoPause=false;h.api.getState().seconds=299;
+ const r=h.people.shift();h.event('playerLeave').emit({playerId:r.id,playerName:r.name});h.advanceTicks(40);
+ assert.equal(h.saved.phase,'paused');assert.deepEqual(h.saved.wins,{});
+});
+test('v1.8 first write failure aborts before inventory loss and preserves preparatory readiness',()=>{
+ const h=timedRoom(),[r,a]=h.people;h.api.getState().config.requireReady=true;markReady(h);
+ a.slots[4]=new h.ItemStack('minecraft:iron_ingot',3);const write=h.world.setDynamicProperty;
+ h.world.setDynamicProperty=()=>{throw Error('expected first-write failure');};
+ h.api.startRound(r);assert.equal(a.slots[4].amount,3);assert.equal(h.api.getState().phase,'lobby');assert.equal(h.api.getState().round,0);
+ h.world.setDynamicProperty=write;h.api.startRound(r);assert.equal(h.saved.phase,'countdown');
+});
+test('v1.8 failed timeout save is recoverable and a partial start cannot resume',()=>{
+ const h=timedGame(),write=h.world.setDynamicProperty;h.api.getState().seconds=299;
+ h.world.setDynamicProperty=(key,value)=>{h.world.setDynamicProperty=write;throw Error('expected interrupted timeout');};
+ h.second();assert.equal(h.saved.phase,'paused');h.api.resume(h.people[0]);h.flush();assert.equal(h.saved.result,'러너 승리');
+ const b=timedRoom();b.world.setTimeOfDay=()=>{throw Error('expected preparation failure');};b.api.startRound(b.people[0]);
+ assert.equal(b.saved.startIncomplete,true);const c=harness(b.saved,true);c.api.resume(c.people[0]);assert.equal(c.saved.phase,'paused');
+});
+test('v1.8 selecting next runner leaves finished roster and revival reconciliation untouched',async()=>{
+ const h=timedGame();h.api.getState().seconds=299;h.second();
+ h.formResponses.push({selection:2});await h.api.selectRunner(h.people[0]);
+ assert.equal(h.saved.runner,'Runner');assert.equal(h.saved.choice,'Hunter1');
+ h.api.startRound(h.people[0]);assert.equal(h.saved.runner,'Hunter1');
+});
+test('v1.8 unsupported or corrupt saves stay untouched even if host commands and spawn events follow',()=>{
+ for(const bad of [{schema:2,phase:'lobby'},{schema:1,phase:'broken'},{schema:1,phase:'running',wins:[]}]){
+  const h=harness(bad,true),p=h.people[0];
+  p.slots[1]=new h.ItemStack('minecraft:diamond',10);
+  h.commands.get('mh:admin').f({sourceEntity:p});h.event('playerSpawn').emit({player:p,initialSpawn:true});h.advanceTicks(100);
+  assert.deepEqual(h.saved,bad);assert.equal(p.slots[1].amount,10);assert.equal(h.shownForms.length,0);
+ }
+});
+test('v1.8 a full old save drops oldest optional recaps before losing lifetime wins or transaction data',()=>{
+ const h=timedGame(),s=h.api.getState();s.round=9;s.wins.Previous=57;
+ s.recentResults=Array.from({length:5},(_,i)=>({round:8-i,roster:['Runner','Hunter1','Hunter2'],seconds:100,winner:'runner',revives:0,hunterDeaths:0,mode:'classic',minutes:0,cause:'dragon'}));
+ s.trackerCraft.pending={kind:'grant',player:'Hunter1',slot:1};
+ const size=Buffer.byteLength(JSON.stringify(s));s.legacyNotes='중'.repeat(Math.ceil((32100-size)/3));
+ h.second();assert.equal(h.saved.recentResults.length,4);assert.equal(h.saved.recentResults[0].round,8);
+ assert.equal(h.saved.wins.Previous,57);assert.deepEqual(h.saved.trackerCraft.pending,s.trackerCraft.pending);
+ assert.equal(h.saved.legacyNotes,s.legacyNotes);assert.ok(Buffer.byteLength(JSON.stringify(h.saved))<=32000);
+});
+test('v1.8 participant names that match JS object keys preserve kits and wins',()=>{
+ const h=timedRoom('speedrun',2),[r,a]=h.people;a.name='__proto__';
+ h.api.startRound(r);h.advanceTicks(100);command(h,'mh:kitoff',r);assert.equal(h.saved.kit.stored[a.name],8);
+ command(h,'mh:kiton',a);assert.equal(starterCount(a),8);h.api.getState().seconds=299;h.second();
+ assert.equal(h.saved.wins[a.name],1);assert.equal(Object.hasOwn(h.saved.wins,a.name),true);
+});
+test('v1.8 failed hunter ground verification cannot charge extra active seconds on each retry',()=>{
+ const h=timedRoom('survival',3,15),[r,a]=h.people,s=h.api.getState(),d=h.dims.get('minecraft:overworld');
+ s.worldMode='portable';s.lobbyBuilt=true;s.startAnchor={...s.start};h.api.startRound(r);h.advanceTicks(399);
+ const get=d.getBlock,top=d.getTopmostBlock;d.getBlock=()=>undefined;d.getTopmostBlock=()=>undefined;
+ h.advanceTicks(1);assert.equal(h.saved.phase,'paused');assert.equal(h.saved.seconds,15);
+ h.api.resume(r);h.advanceTicks(50);assert.equal(h.saved.phase,'paused');assert.equal(h.saved.seconds,15);
+ d.getBlock=get;d.getTopmostBlock=top;h.api.resume(r);assert.equal(h.saved.phase,'running');
+ assert.equal(a.location.y,65);assert.equal(h.saved.seconds,15);h.advanceTicks(20);assert.equal(h.saved.seconds,16);
+});
+test('v1.8 failed confirmation and practice results never erase previous official history',async()=>{
+ const h=timedGame('survival',2),[r]=h.people;h.api.getState().seconds=299;h.second();
+ const saved=h.saved.recentResults;h.formResponses.push({selection:0});await h.api.confirmStart(r);
+ assert.equal(h.saved.phase,'ended');h.people.pop();h.api.startRound(r,true);
+ h.advanceTicks(100);h.api.getState().seconds=299;h.second();assert.deepEqual(h.saved.recentResults,saved);
+ assert.deepEqual(h.saved.wins,{Runner:1});
 });

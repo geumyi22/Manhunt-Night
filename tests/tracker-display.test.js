@@ -131,3 +131,22 @@ test('two owners retain independent frame state and unchanged angles do not rewr
  a.yaw=-90;display.update(a,points.S);assert.equal(a.items[3].typeId,'mh:tracker_8');assert.equal(b.items[3].typeId,'mh:tracker_24');
  const writes=a.writes;display.update(a,points.S);assert.equal(a.writes,writes);display.reset();a.reads=0;display.update(a,points.S);assert.equal(a.reads,38,'After reset one scan, selected-slot fallback and cached tracker read are expected');
 });
+
+test('an empty cache skips rotation math and a held tracker requires only one stack read per update',()=>{
+ const {display,player}=displayHarness(),p=player('A');let rotations=0;
+ p.getRotation=()=>{rotations++;return {x:0,y:0};};
+ display.scan(p);p.reads=0;display.update(p,points.W);assert.equal(rotations,0);assert.equal(p.reads,1);
+ p.items[0]={typeId:'mh:tracker_0',amount:1};p.reads=0;
+ display.update(p,points.W);assert.equal(p.items[0].typeId,'mh:tracker_8');assert.equal(rotations,1);assert.equal(p.reads,1);
+ p.items[0]={typeId:'minecraft:diamond',amount:2};p.reads=0;display.update(p,points.E);
+ assert.equal(p.reads,1);assert.equal(p.items[0].amount,2);assert.equal(p.writes,1);
+});
+test('native indexed dynamic properties and custom label survive tracker rotation',()=>{
+ const {player}=displayHarness(),p=player('A');
+ const display=createTrackerDisplay({inventory:q=>q.inventory,makeTracker:typeId=>({typeId,props:{},setDynamicProperty(id,value){this.props[id]=value;},setLore(lines){this.lore=lines;}})});
+ p.items[0]={typeId:'mh:tracker_0',amount:1,nameTag:'첫 번째 추적기',getLore:()=>['소지자 기념품'],
+  getDynamicPropertyIds:()=>({0:'mh:owner',1:'mh:round',length:2}),getDynamicProperty:id=>id==='mh:owner'?'A':2};
+ display.update(p,points.W);assert.equal(p.items[0].typeId,'mh:tracker_8');
+ assert.equal(p.items[0].nameTag,'첫 번째 추적기');assert.deepEqual(p.items[0].lore,['소지자 기념품']);
+ assert.deepEqual(p.items[0].props,{'mh:owner':'A','mh:round':2});
+});

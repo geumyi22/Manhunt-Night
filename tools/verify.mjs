@@ -6,7 +6,8 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 import {collectFiles,readZip} from './archive.mjs';
 import {readNBT} from './nbt.mjs';
 export const ROOT=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
-export const VERSION='1.7.5';
+export const VERSION='1.8.0';
+export const EDITION='Stable';
 export const NAMES={world:`Manhunt_Night_v${VERSION}.mcworld`,addon:`Manhunt_Night_v${VERSION}.mcaddon`,source:`Manhunt_Night_Source_v${VERSION}.zip`,bundle:`Manhunt_Night_v${VERSION}_FullFiles.zip`};
 export const sha256=data=>crypto.createHash('sha256').update(data).digest('hex');
 export const parseJSON=bytes=>JSON.parse(Buffer.from(bytes).toString('utf8').replace(/^\ufeff/,''));
@@ -21,6 +22,12 @@ export function verifyPacks(bp,rp){
   for(const entry of [manifest.header,...manifest.modules]){assert(UUID.test(entry.uuid));allIds.push(entry.uuid);assert.deepEqual(entry.version,version);}
  }
  assert.equal(new Set(allIds).size,allIds.length,'Manifest UUID collision');
+ assert.deepEqual(allIds,[
+  '514dff1a-f0c7-4715-9083-1bf1365ba388','e954f11b-62ae-4588-94e3-d4a8a28749b6','01f73c02-b934-4233-84c2-230a0da12f9e',
+  'b3f59241-6fa7-4eef-9273-375b64d7c929','71ca7f25-d65e-4d2b-85a4-f8e4852c1689'
+ ],'Existing BP/RP IDs must be preserved');
+ for(const pack of [bm,rm])assert(pack.header.description.includes('v'+VERSION+' '+EDITION));
+ for(const module of ['match','results'])assert(bp.has('scripts/'+module+'.js'));
  assert.equal(bm.dependencies.find(d=>d.module_name==='@minecraft/server')?.version,'2.11.0');assert.equal(bm.dependencies.find(d=>d.module_name==='@minecraft/server-ui')?.version,'2.3.0');
  assert.deepEqual(bm.dependencies.find(d=>d.uuid),{uuid:rm.header.uuid,version});assert(!JSON.stringify(bm).includes('-beta'));
  assert.equal(bm.modules.find(m=>m.type==='script').entry,'scripts/main.js');assert(bp.has('scripts/main.js'));assert(bp.has('scripts/tracker-crafting.js'));assert(bp.has('scripts/summon.js'));assert(bp.has('scripts/runner-special.js'));
@@ -73,9 +80,10 @@ export async function verifyDistribution(dir=path.join(ROOT,'dist'),{addonOnly=f
  const manifest=parseJSON(fs.readFileSync(path.join(dir,'BUILD_MANIFEST.json')));
  if(!addonOnly){
   const world=readZip(fs.readFileSync(path.join(dir,NAMES.world))),bm=json(bp,'manifest.json'),rm=json(rp,'manifest.json');
+  assert.equal(manifest.releaseStatus,'STABLE');assert.equal(manifest.version,VERSION);
   assert.deepEqual(json(world,'world_behavior_packs.json'),[{pack_id:bm.header.uuid,version:bm.header.version}]);assert.deepEqual(json(world,'world_resource_packs.json'),[{pack_id:rm.header.uuid,version:rm.header.version}]);
   for(const [files,prefix]of [[bp,'behavior_packs/ManhuntNight_BP/'],[rp,'resource_packs/ManhuntNight_RP/']])for(const [name,data]of files)assert(data.equals(world.get(prefix+name)),'Embedded pack mismatch '+name);
-  const nbt=readNBT(world.get('level.dat')).value;assert(nbt.LevelName.value.includes(`v${VERSION}`));assert.equal(nbt.spawnradius.value,0);assert.equal(nbt.commandblocksenabled.value,0);
+  const nbt=readNBT(world.get('level.dat')).value;assert(nbt.LevelName.value.includes(`v${VERSION} ${EDITION}`));assert.equal(String(nbt.RandomSeed.value),manifest.baseWorld.seed);assert.equal(nbt.spawnradius.value,0);assert.equal(nbt.commandblocksenabled.value,0);
   for(const [key,entry]of Object.entries(nbt.experiments?.value??{}))if(!['experiments_ever_used','saved_with_toggled_experiments'].includes(key))assert.equal(entry.value,0);
   const dbEntries=[...world.keys()].filter(n=>n.startsWith('db/'));assert.equal(dbEntries.length,manifest.baseWorld.databaseFiles.length);
   for(const entry of manifest.baseWorld.databaseFiles){assert(world.has(entry.file));assert.equal(sha256(world.get(entry.file)),entry.sha256,'Original terrain mismatch '+entry.file);}
@@ -84,6 +92,8 @@ export async function verifyDistribution(dir=path.join(ROOT,'dist'),{addonOnly=f
  const checksumLines=fs.readFileSync(path.join(dir,'SHA256SUMS.txt'),'utf8').trim().split(/\r?\n/);assert(checksumLines.includes(`${sha256(friends)}  FRIENDS_TEST.md`),'Friends checklist missing from SHA256SUMS');
  for(const line of checksumLines){const match=line.match(/^([a-f0-9]{64})  (.+)$/);assert(match);assert.equal(sha256(fs.readFileSync(path.join(dir,match[2]))),match[1],'SHA-256 mismatch '+match[2]);}
  if(bundle&&!addonOnly){const whole=readZip(fs.readFileSync(path.join(dir,NAMES.bundle)));for(const name of [NAMES.world,NAMES.addon,NAMES.source,'README.md','INSTALL.md','FEATURES.md','CHANGELOG.md','QA_REPORT.md','FRIENDS_TEST.md','SHA256SUMS.txt','BUILD_MANIFEST.json']){assert(whole.has(name));assert(whole.get(name).equals(fs.readFileSync(path.join(dir,name))));}
+  assert.equal(whole.size,checksumLines.length+1);
+  for(const name of [...whole.keys()])assert(whole.get(name).equals(fs.readFileSync(path.join(dir,name))),'Bundle byte mismatch: '+name);
   assert.equal(fs.readFileSync(path.join(dir,NAMES.bundle+'.sha256'),'utf8').trim(),`${sha256(fs.readFileSync(path.join(dir,NAMES.bundle)))}  ${NAMES.bundle}`);result.bundle='PASS';}
  return {...result,zipCRC:'PASS',sourceAndDistributedPacks:'PASS',checksums:'PASS',mode:addonOnly?'addon-only':'world+addon+source'};
 }

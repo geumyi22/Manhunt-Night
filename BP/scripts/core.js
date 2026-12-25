@@ -1,5 +1,6 @@
 import {newExtra} from './expansion-core.js';
-export const VERSION = '1.7.5';
+import {matchOptions, pacedSeconds} from './match.js';
+export const VERSION = '1.8.0';
 export const MIN_PLAYERS = 2;
 export const MAX_PLAYERS = 8;
 export const TRACKER_UNLOCK_SECONDS = 15 * 60;
@@ -17,19 +18,19 @@ export const DEFAULT_CONFIG = Object.freeze({configVersion:2,grace:60,food:8,fri
  summonDistance:350,summonCooldownSeconds:300,summonMaxUses:2,summonAcquire:'recipe',summonSound:true});
 export function normalizeConfig(old={},migrateLegacy=false) {
   const legacy=migrateLegacy&&!old.configVersion;
-  return {...DEFAULT_CONFIG,...old,...(legacy?{trackerMode:old.features?.craftCompass===false?'hud':'compass',wildRespawnBase:3}:{}),configVersion:2,
+  return {...DEFAULT_CONFIG,...old,...matchOptions(old),...(legacy?{trackerMode:old.features?.craftCompass===false?'hud':'compass',wildRespawnBase:3}:{}),configVersion:2,
     proximityDistances:[...(old.proximityDistances??DEFAULT_CONFIG.proximityDistances)],features:{...FEATURE_DEFAULTS,...(old.features||{})}};
 }
 export function trackerMode(config){return config.trackerMode==='random'?(config.randomCrafting===false?'disabled':'random'):config.trackerMode;}
 export function featureOn(config,key) {return config.features?.[key]!==false;}
-export function unlockAfter(config){return featureOn(config,'trackerDelay')?Math.max(0,Math.min(30,Math.floor(config.trackerDelayMinutes??15)))*60:0;}
+export function unlockAfter(config){return featureOn(config,'trackerDelay')?pacedSeconds(config,Math.max(0,Math.min(30,Math.floor(config.trackerDelayMinutes??15)))*60):0;}
 
 export const trackerUnlocked = seconds => seconds >= TRACKER_UNLOCK_SECONDS;
 export const ACTIVE = ['countdown', 'grace', 'running'];
 export const DIM_NAMES = {'minecraft:overworld':'오버월드','minecraft:nether':'네더','minecraft:the_end':'엔드'};
 export function newState() {
   return {schema:1, phase:'lobby', host:'', runner:'', choice:'', roster:[], config:normalizeConfig(),
-    seconds:0, remaining:0, previous:'running', routes:{}, deaths:{}, wins:{}, round:0, practice:false,
+    seconds:0, remaining:0, previous:'running', routes:{}, deaths:{}, wins:{}, recentResults:[], resultCause:'', round:0, practice:false,
     start:null, startAnchor:null,lobby:null, lobbyBuilt:false,worldMode:'classic',fortressWaypoint:null,autoFortresses:[], result:'', kit:null, runnerRespawns:0,runnerLifeBonus:0,revivePending:null,trackerCraft:null,summon:null, runnerRespawning:false, pendingRunnerVictory:false,pendingOutcome:null, dragonDefeated:false, extra:newExtra()};
 }
 export function validateStart(names, runner, practice=false) {

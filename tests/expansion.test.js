@@ -1,7 +1,7 @@
 import test from 'node:test';import assert from 'node:assert/strict';
 import {newState} from '../BP/scripts/core.js';import {newExtra,inBounds,RECEIVER} from '../BP/scripts/expansion-core.js';import {createExpansion} from '../BP/scripts/expansion.js';
-function setup(){const s={...newState(),phase:'running',runner:'R',roster:['R','A','B'],start:{x:0,y:64,z:0}};const messages=[],drops=[],errors=[];const dims=Object.fromEntries(['overworld','nether','the_end'].map(n=>[n,{id:'minecraft:'+n,spawnItem:i=>drops.push(i),heightRange:{max:320},spawnParticle(_id,p){if(p.y>=320)throw Error('out of world');},getBlock:()=>({typeId:'minecraft:air'})}]));
- const people=s.roster.map(name=>({name,location:{x:0,y:64,z:0},dimension:dims.overworld,selectedSlotIndex:0,dead:false,camera:{active:false,clear(){this.active=false;},setCamera(){this.active=true;}},getHeadLocation(){return {...this.location,y:this.location.y+1.6};},teleport(p,o){this.location={...p};this.dimension=o.dimension;},items:[],inv:{getItem:()=>({typeId:RECEIVER}),addItem(i){people.find(p=>p.inv===this).items.push(i);}}}));
+function setup(){const s={...newState(),phase:'running',runner:'R',roster:['R','A','B'],start:{x:0,y:64,z:0}};const messages=[],drops=[],errors=[];const dims=Object.fromEntries(['overworld','nether','the_end'].map(n=>[n,{id:'minecraft:'+n,spawnItem:i=>drops.push(i),heightRange:{max:320},spawnParticle(_id,p){if(p.y>=320)throw Error('out of world');},getBlock:pos=>({typeId:pos.y===63?'minecraft:stone':'minecraft:air'})}]));
+ const people=s.roster.map(name=>({name,location:{x:0,y:64,z:0},dimension:dims.overworld,selectedSlotIndex:0,dead:false,camera:{active:false,clear(){this.active=false;},setCamera(){this.active=true;}},getHeadLocation(){return {...this.location,y:this.location.y+1.6};},teleport(p,o){this.location={...p};this.dimension=o.dimension;},tryTeleport(p,o){assert.equal(o.checkForBlocks,true);this.teleport(p,o);return true;},items:[],inv:{getItem:()=>({typeId:RECEIVER}),addItem(i){people.find(p=>p.inv===this).items.push(i);}}}));
  const world={getAllPlayers:()=>people,getDimension:n=>dims[n]},system={currentTick:0};class ItemStack{constructor(typeId,amount){this.typeId=typeId;this.amount=amount;}}
  const x=createExpansion(world,system,()=>s,{tell:(p,m)=>messages.push({name:p.name,m}),inventory:p=>p.inv,ItemStack,report:(w,e)=>errors.push([w,e]),isDead:p=>p.dead});
  return {s,x,people,dims,messages,drops,errors,system};}
@@ -162,4 +162,57 @@ test('turning off automatic discovery suppresses stored automatic coordinate hin
  h.x.second();assert.equal(h.s.extra.hintSent,false);assert.doesNotMatch(h.messages[0].m,/X 610/);
  h.s.fortressWaypoint={x:220,z:-330};h.x.second();
  assert.equal(h.s.extra.hintSent,true);assert.match(h.messages.at(-1).m,/X 220, Z -330/);
+});
+
+test('v1.8: a stale previous position cannot escape the new portable border',()=>{
+ const h=setup(),r=h.people[0];h.s.worldMode='portable';h.s.start={x:40000.5,y:64,z:-24000.5};
+ h.s.extra.safe={R:{'minecraft:nether':{x:0,y:64,z:0}}};r.dimension=h.dims.nether;
+ r.location={x:5625,y:64,z:-3001};h.x.tick();
+ assert.equal(r.dimension,h.dims.overworld);assert.deepEqual(r.location,h.s.start);
+ assert.equal(h.s.extra.safe.R['minecraft:nether'],undefined);assert.equal(h.errors.length,0);
+});
+test('v1.8: cached border locations use own name keys even after saving and reloading',()=>{
+ for(const name of ['__proto__','constructor','hasOwnProperty','toString']){
+  const h=setup(),p=h.people[1];p.name=name;h.s.roster[1]=name;
+  const dim=p.dimension.id,old=Object.prototype[dim];
+  p.location.x=321;h.x.tick();
+  assert.equal(Object.prototype[dim],old);assert(Object.prototype.hasOwnProperty.call(h.s.extra.safe,name));
+  h.s.extra=JSON.parse(JSON.stringify(h.s.extra));p.location.x=5000;h.system.currentTick=10;h.x.tick();
+  assert.equal(p.location.x,321);assert.equal(h.errors.length,0);
+ }
+});
+test('v1.8: invalid saved coordinates and damaged maps fall back to validated start',()=>{
+ for(const safe of [null,42,[],{R:'old'},{R:{'minecraft:overworld':{x:14,y:NaN,z:0}}},
+   {R:{'minecraft:overworld':{x:'14',y:64,z:0}}},{R:{'minecraft:overworld':{x:14,y:500,z:0}}}]){
+  const h=setup(),r=h.people[0];h.s.extra.safe=safe;r.location.x=5000;
+  h.x.tick();assert.deepEqual(r.location,h.s.start);assert.equal(h.errors.length,0);
+ }
+});
+test('v1.8: a failed collision check or dangerous old position uses a safe start',()=>{
+ for(const why of ['collision','lava','air','unloaded']){
+  const h=setup(),r=h.people[0],d=r.dimension;
+  r.location.x=4999;h.x.tick();const get=d.getBlock;
+  d.getBlock=point=>{
+   if(point.x===4999&&point.y===63){
+    if(why==='unloaded')throw Error('chunk unloaded');
+    if(why!=='collision')return {typeId:'minecraft:'+why};
+   }
+   return get(point);
+  };
+  const move=r.tryTeleport.bind(r);r.tryTeleport=(point,o)=>why==='collision'&&point.x===4999?false:move(point,o);
+  r.location.x=5000;h.system.currentTick=10;h.x.tick();
+  assert.deepEqual(r.location,h.s.start);assert.equal(h.errors.length,0);
+ }
+});
+test('v1.8: no forced teleport when neither location is safe, then recovery after terrain loads',()=>{
+ const h=setup(),p=h.people[0],d=p.dimension,get=d.getBlock;
+ p.location.x=5000;d.getBlock=()=>undefined;h.x.tick();h.system.currentTick=10;h.x.tick();
+ assert.equal(p.location.x,5000);assert.equal(h.messages.length,1);assert.match(h.messages[0].m,/안전/);
+ d.getBlock=get;h.system.currentTick=20;h.x.tick();assert.deepEqual(p.location,h.s.start);
+});
+test('v1.8: in-bounds border tracking does no block reads or teleports',()=>{
+ const h=setup();let reads=0;h.dims.overworld.getBlock=()=>{reads++;};
+ for(const p of h.people)p.tryTeleport=()=>assert.fail('unexpected movement');
+ for(let tick=0;tick<100;tick+=10){h.system.currentTick=tick;h.x.tick();}
+ assert.equal(reads,0);assert.equal(h.errors.length,0);
 });
